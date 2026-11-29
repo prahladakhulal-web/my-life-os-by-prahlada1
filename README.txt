@@ -1,0 +1,5 @@
+MY LIFE OS V1 — Simple phone repair and sales
+
+Install: create a NEW GitHub repository (suggested name my-life-os-v1), upload the extracted files into its root, then enable Settings > Pages > Deploy from a branch > main / (root). Open the published URL. Do not overwrite the old V8.6 repository.
+
+Uses the same Firebase project and owner sign-in as V8.6 but stores new data in users/{owner}/v1records. No migration, no inventory, no stock deduction, no financial reports. V8.6 backup may not include the new collection. The old repository, rules and data were not modified. The supplied old rules permit all owner reads/writes; the actual deployed rules must allow owner access to this new path. Do not loosen permissions to public. Sign in with existing owner credentials. Online connection required to save. Search by customer, phone, model, item, date, notes or type; search "sale" or "repair" to view that type. Edit or void within search results. Voids preserve history. No hard delete. New app is not a replacement for the existing stock system. Live Firebase test not performed.

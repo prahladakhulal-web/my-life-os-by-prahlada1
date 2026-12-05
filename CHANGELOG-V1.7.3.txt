@@ -1,0 +1,8 @@
+V1.7.3
+- Multi-item sales invoice (up to 100 product lines)
+- Per-line quantity, unit price, and line total
+- Automatic invoice grand total
+- One optional customer name per invoice
+- Itemized details in Home Search, All History, and Recycle Bin
+- Legacy single-item sale compatibility
+- Firebase project, owner, and collection path unchanged

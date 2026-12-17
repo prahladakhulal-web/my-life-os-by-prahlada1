@@ -39,9 +39,10 @@ function setSync(ok){synced=ok;for(const b of document.querySelectorAll('#editor
 function recordList(){return list.filter(r=>r.kind==='repair'||r.kind==='sale');}
 function activeRecordList(){return recordList().filter(r=>!r.deletedAt);}
 function activeRepairList(){return activeRecordList().filter(r=>r.kind==='repair'&&!r.voided&&!FINAL_REPAIR_STATUSES.has(repairStatusValue(r)));}
+function activeSaleList(){return activeRecordList().filter(r=>r.kind==='sale');}
 function permanentDeleteEntries(){return historyEntries().filter(e=>e.action==='permanently_deleted');}
 function trashedRecordList(){return recordList().filter(r=>!!r.deletedAt);}
-function showHome(force=false){if(!$('editor').hidden&&formDirty&&!force&&!confirm('မသိမ်းရသေးသော အချက်အလက်များ ပျောက်သွားနိုင်ပါသည်။ မထွက်ခင် သေချာပါသလား?'))return;formDirty=false;hideBrands();editing=null;activeKind=null;$('home').hidden=false;$('editor').hidden=true;$('historyPage').hidden=true;$('recyclePage').hidden=true;$('receivedPage').hidden=true;$('deletedPage').hidden=true;$('formError').textContent='';render();}
+function showHome(force=false){if(!$('editor').hidden&&formDirty&&!force&&!confirm('မသိမ်းရသေးသော အချက်အလက်များ ပျောက်သွားနိုင်ပါသည်။ မထွက်ခင် သေချာပါသလား?'))return;formDirty=false;hideBrands();editing=null;activeKind=null;$('home').hidden=false;$('editor').hidden=true;$('historyPage').hidden=true;$('recyclePage').hidden=true;$('receivedPage').hidden=true;$('deletedPage').hidden=true;$('salesPage').hidden=true;$('customerPage').hidden=true;$('customerProfilePage').hidden=true;$('formError').textContent='';render();}
 function saleItemsOf(record){
  if(Array.isArray(record?.items)&&record.items.length){
   return record.items.map(x=>({item:String(x.item??x.name??'').trim(),qty:Number(x.qty??1),price:Number(x.price??0)}));
@@ -71,7 +72,7 @@ function addSaleItemRow(item={},focus=false,markDirty=false){
  const qtyLabel=document.createElement('label');qtyLabel.textContent='အရေအတွက်';
  const qty=document.createElement('input');qty.type='number';qty.min='1';qty.max='1000000';qty.step='1';qty.required=true;qty.inputMode='numeric';qty.dataset.saleField='qty';qty.value=String(item.qty??1);qtyLabel.append(qty);
  const priceLabel=document.createElement('label');priceLabel.textContent='တစ်ခုဈေး (Ks)';
- const price=document.createElement('input');price.type='number';price.min='0';price.max='1000000000';price.step='1';price.required=true;price.inputMode='numeric';price.dataset.saleField='price';price.value=String(item.price??0);priceLabel.append(price);
+ const price=document.createElement('input');price.type='number';price.min='0';price.max='1000000000';price.step='1';price.required=true;price.inputMode='numeric';price.dataset.saleField='price';price.value=item.price===undefined||item.price===null?'':String(item.price);priceLabel.append(price);
  grid.append(qtyLabel,priceLabel);row.append(grid);
  const lineTotal=document.createElement('div');lineTotal.className='sale-line-total';lineTotal.textContent='ပစ္စည်းစုစုပေါင်း: 0 Ks';row.append(lineTotal);
  host.append(row);renumberSaleItems();updateTotal();if(focus)name.focus();if(markDirty&&!$('editor').hidden&&!busy)formDirty=true;
@@ -90,8 +91,8 @@ function openForm(kind,r=null){
  if(kind==='repair'&&!r)f.elements.phone.value='09';
  hideBrands();
  if(r)for(const el of f.elements)if(el.name&&r[el.name]!==undefined)el.value=r[el.name];
- if(kind==='sale'){$('saleItems').replaceChildren();for(const item of (r?saleItemsOf(r):[{item:'',qty:1,price:0}]))addSaleItemRow(item,false,false);}
- $('formTitle').textContent=(kind==='repair'?'ဖုန်းလက်ခံ':'အရောင်း')+(r?' ပြင်မယ်':' မှတ်မယ်');$('formError').textContent='';$('notice').textContent='';formDirty=false;$('home').hidden=true;$('historyPage').hidden=true;$('recyclePage').hidden=true;$('receivedPage').hidden=true;$('deletedPage').hidden=true;$('editor').hidden=false;repair.hidden=kind!=='repair';sale.hidden=kind!=='sale';updateTotal();
+ if(kind==='sale'){$('saleItems').replaceChildren();for(const item of (r?saleItemsOf(r):[{item:'',qty:1,price:''}]))addSaleItemRow(item,false,false);}
+ $('formTitle').textContent=(kind==='repair'?'ဖုန်းလက်ခံ':'အရောင်း')+(r?' ပြင်မယ်':' မှတ်မယ်');$('formError').textContent='';$('notice').textContent='';formDirty=false;$('home').hidden=true;$('historyPage').hidden=true;$('recyclePage').hidden=true;$('receivedPage').hidden=true;$('deletedPage').hidden=true;$('salesPage').hidden=true;$('editor').hidden=false;repair.hidden=kind!=='repair';sale.hidden=kind!=='sale';updateTotal();
 }
 
 const MYANMAR_DIGITS='၀၁၂၃၄၅၆၇၈၉';
@@ -142,10 +143,10 @@ function makeRepairStatusControls(r){
 }
 function saleDetailsText(r){
  const lines=saleItemsOf(r).map((x,i)=>`${i+1}. ${x.item||'ပစ္စည်း'} — ${fmt(x.qty)} ခု × ${fmt(x.price)} Ks = ${fmt(x.qty*x.price)} Ks`);
- return [r.name?'Customer: '+r.name:'',r.date||'',...lines,`စုစုပေါင်း: ${fmt(saleTotalOf(r))} Ks`,r.note||''].filter(Boolean).join('\n');
+ return [r.name?'Customer: '+r.name:'',r.phone?'Phone: '+r.phone:'',r.date||'',...lines,`စုစုပေါင်း: ${fmt(saleTotalOf(r))} Ks`,r.note||''].filter(Boolean).join('\n');
 }
 function render(){
- $('recycleCount').textContent=String(trashedRecordList().length);$('receivedCount').textContent=String(activeRepairList().length);$('deletedCount').textContent=String(permanentDeleteEntries().length);
+ $('recycleCount').textContent=String(trashedRecordList().length);$('receivedCount').textContent=String(activeRepairList().length);$('salesCount').textContent=String(activeSaleList().length);$('deletedCount').textContent=String(permanentDeleteEntries().length);
  const q=normalizeSearch($('search').value);$('results').hidden=!q;$('records').replaceChildren();if(!q){$('count').textContent='';return;}
  const found=activeRecordList().filter(r=>matches(r,q)).sort((a,b)=>String(b.date).localeCompare(String(a.date))||timeMs(b.createdAt)-timeMs(a.createdAt));$('count').textContent=found.length+' records';
  if(!found.length){$('records').textContent='မှတ်တမ်း မတွေ့ပါ။';return;}
@@ -160,7 +161,7 @@ function render(){
  }
 }
 
-function setBusy(v){busy=v;setSync(synced);$('back').disabled=v;$('logout').disabled=v;render();if(!$('historyPage').hidden)renderHistory();if(!$('recyclePage').hidden)renderRecycleBin();if(!$('receivedPage').hidden)renderReceived();if(!$('deletedPage').hidden)renderDeleted();}
+function setBusy(v){busy=v;setSync(synced);$('back').disabled=v;$('logout').disabled=v;render();if(!$('historyPage').hidden)renderHistory();if(!$('recyclePage').hidden)renderRecycleBin();if(!$('receivedPage').hidden)renderReceived();if(!$('deletedPage').hidden)renderDeleted();if(!$('salesPage').hidden)renderSalesHistory();}
 function readForm(f,kind){
  const raw=Object.fromEntries(new FormData(f));const r={kind,date:raw.date,note:(raw.note||'').trim()};
  if(!/^\d{4}-\d{2}-\d{2}$/.test(r.date))throw Error('ရက်စွဲ စစ်ဆေးပါ။');
@@ -171,11 +172,11 @@ function readForm(f,kind){
   const rows=[...$('saleItems').querySelectorAll('.sale-item-row')];
   if(!rows.length)throw Error('အနည်းဆုံး ပစ္စည်းတစ်မျိုး ထည့်ပါ။');
   if(rows.length>100)throw Error('ဘောင်ချာတစ်ခုတွင် ပစ္စည်းအမျိုးအစား ၁၀၀ ခုအထိသာ ထည့်နိုင်ပါသည်။');
-  const items=rows.map(row=>({item:row.querySelector('[data-sale-field="item"]').value.trim(),qty:Number(row.querySelector('[data-sale-field="qty"]').value),price:Number(row.querySelector('[data-sale-field="price"]').value)}));
-  for(const x of items){if(!x.item||!Number.isSafeInteger(x.qty)||x.qty<1||x.qty>1000000||!Number.isSafeInteger(x.price)||x.price<0||x.price>1000000000)throw Error('ပစ္စည်းအမည်၊ အရေအတွက်နှင့် တစ်ခုဈေးကို စစ်ဆေးပါ။');}
+  const items=rows.map(row=>({item:row.querySelector('[data-sale-field="item"]').value.trim(),qty:Number(row.querySelector('[data-sale-field="qty"]').value),priceText:row.querySelector('[data-sale-field="price"]').value.trim(),price:Number(row.querySelector('[data-sale-field="price"]').value)}));
+  for(const x of items){if(!x.item||!Number.isSafeInteger(x.qty)||x.qty<1||x.qty>1000000||x.priceText===''||!Number.isSafeInteger(x.price)||x.price<0||x.price>1000000000)throw Error('ပစ္စည်းအမည်၊ အရေအတွက်နှင့် တစ်ခုဈေးကို ဖြည့်ပြီး စစ်ဆေးပါ။');delete x.priceText;}
   const total=items.reduce((sum,x)=>sum+x.qty*x.price,0);if(!Number.isSafeInteger(total))throw Error('ဘောင်ချာစုစုပေါင်းငွေ အလွန်များနေပါသည်။');
   const totalQty=items.reduce((sum,x)=>sum+x.qty,0);
-  Object.assign(r,{name:(raw.name||'').trim(),items:items.map(x=>({...x,lineTotal:x.qty*x.price})),item:items.map(x=>x.item).join(' / '),total,qty:items.length===1?items[0].qty:1,price:items.length===1?items[0].price:total,totalQty});
+  Object.assign(r,{name:(raw.name||'').trim(),phone:asciiDigits(raw.phone||'').replace(/\\s+/g,' ').trim(),items:items.map(x=>({...x,lineTotal:x.qty*x.price})),item:items.map(x=>x.item).join(' / '),total,qty:items.length===1?items[0].qty:1,price:items.length===1?items[0].price:total,totalQty});
  }
  return r;
 }
@@ -270,7 +271,7 @@ async function moveToTrash(r){
 }
 
 function openRecycleBin(){
- $('home').hidden=true;$('editor').hidden=true;$('historyPage').hidden=true;$('receivedPage').hidden=true;$('deletedPage').hidden=true;$('recyclePage').hidden=false;
+ $('home').hidden=true;$('editor').hidden=true;$('historyPage').hidden=true;$('receivedPage').hidden=true;$('deletedPage').hidden=true;$('salesPage').hidden=true;$('recyclePage').hidden=false;
  $('recycleSearch').value='';renderRecycleBin();
 }
 
@@ -296,7 +297,7 @@ function renderRecycleBin(){
 }
 
 function openReceived(){
- $('home').hidden=true;$('editor').hidden=true;$('historyPage').hidden=true;$('recyclePage').hidden=true;$('deletedPage').hidden=true;$('receivedPage').hidden=false;
+ $('home').hidden=true;$('editor').hidden=true;$('historyPage').hidden=true;$('recyclePage').hidden=true;$('deletedPage').hidden=true;$('salesPage').hidden=true;$('receivedPage').hidden=false;
  $('receivedSearch').value='';renderReceived();
 }
 function renderReceived(){
@@ -320,7 +321,7 @@ function renderReceived(){
  }
 }
 function openDeleted(){
- $('home').hidden=true;$('editor').hidden=true;$('historyPage').hidden=true;$('recyclePage').hidden=true;$('receivedPage').hidden=true;$('deletedPage').hidden=false;
+ $('home').hidden=true;$('editor').hidden=true;$('historyPage').hidden=true;$('recyclePage').hidden=true;$('receivedPage').hidden=true;$('salesPage').hidden=true;$('deletedPage').hidden=false;
  $('deletedSearch').value='';renderDeleted();
 }
 function renderDeleted(){
@@ -434,9 +435,116 @@ function renderHistory(){
   host.append(box);
  }
 }
-function openHistory(){ $('home').hidden=true;$('editor').hidden=true;$('recyclePage').hidden=true;$('receivedPage').hidden=true;$('deletedPage').hidden=true;$('historyPage').hidden=false;renderHistory(); }
 
-$('search').oninput=render;$('clearSearch').onclick=()=>{$('search').value='';render();$('search').focus();};$('newRepair').onclick=()=>openForm('repair');$('newSale').onclick=()=>openForm('sale');$('openHistory').onclick=openHistory;$('openRecycle').onclick=openRecycleBin;$('openReceived').onclick=openReceived;$('openDeleted').onclick=openDeleted;$('historyBack').onclick=showHome;$('recycleBack').onclick=showHome;$('receivedBack').onclick=showHome;$('deletedBack').onclick=showHome;$('receivedSearch').oninput=renderReceived;$('deletedSearch').oninput=renderDeleted;$('recycleSearch').oninput=renderRecycleBin;$('historySearch').addEventListener('input',renderHistory);$('historySearch').addEventListener('search',renderHistory);$('historySearch').addEventListener('change',renderHistory);$('historyType').onchange=renderHistory;$('historyFrom').onchange=renderHistory;$('historyTo').onchange=renderHistory;$('clearHistoryFilters').onclick=()=>{$('historySearch').value='';$('historyType').value='all';$('historyFrom').value='';$('historyTo').value='';renderHistory();};$('back').onclick=()=>showHome();sale.oninput=updateTotal;$('saleItems').addEventListener('input',updateTotal);$('addSaleItem').onclick=()=>{addSaleItemRow({item:'',qty:1,price:0},true,true);};$('saleItems').addEventListener('click',e=>{const button=e.target.closest('.sale-item-remove');if(!button||button.disabled)return;button.closest('.sale-item-row').remove();renumberSaleItems();updateTotal();if(!$('editor').hidden&&!busy)formDirty=true;});repair.onsubmit=e=>save(e,'repair');sale.onsubmit=e=>save(e,'sale');
+function openSalesHistory(){
+ $('home').hidden=true;$('editor').hidden=true;$('historyPage').hidden=true;$('recyclePage').hidden=true;$('receivedPage').hidden=true;$('deletedPage').hidden=true;$('salesPage').hidden=false;
+ $('salesSearch').value='';$('salesFrom').value='';$('salesTo').value='';renderSalesHistory();
+}
+function renderSalesHistory(){
+ const host=$('salesRecords');if(!host||$('salesPage').hidden)return;host.replaceChildren();
+ const all=activeSaleList();
+ const q=normalizeSearch($('salesSearch').value),from=$('salesFrom').value,to=$('salesTo').value;
+ const found=all.filter(r=>{
+  const d=r.date||'';
+  if((from||to)&&!d)return false;if(from&&d<from)return false;if(to&&d>to)return false;
+  if(q&&!searchMatchesText([r.id,r.name,r.phone,r.date,r.item,r.note,saleDetailsText(r),JSON.stringify(r.items||[])].filter(Boolean).join(' '),q))return false;
+  return true;
+ }).sort((a,b)=>String(b.date).localeCompare(String(a.date))||timeMs(b.createdAt)-timeMs(a.createdAt));
+ const revenue=all.filter(r=>!r.voided).reduce((sum,r)=>sum+saleTotalOf(r),0);
+ const cancelled=all.filter(r=>r.voided).length;
+ $('salesSummary').textContent=`မှတ်တမ်း ${all.length} ခု · ရောင်းရငွေ ${fmt(revenue)} Ks · ပယ်ဖျက် ${cancelled} ခု · ယခုတွေ့ရှိ ${found.length} ခု`;
+ if(!found.length){const empty=document.createElement('p');empty.className='history-empty';empty.textContent='အရောင်းမှတ်တမ်း မတွေ့ပါ။ Search သို့မဟုတ် ရက်စွဲ Filter ကို ပြန်စစ်ပါ။';host.append(empty);return;}
+ let lastDate=null;
+ for(const r of found){
+  if(r.date!==lastDate){const day=document.createElement('div');day.className='history-day-heading';day.textContent='📅 '+(r.date||'ရက်စွဲမသိ');host.append(day);lastDate=r.date;}
+  const box=document.createElement('article');box.className='view-entry';
+  const head=document.createElement('div');head.className='history-head';
+  const title=document.createElement('strong');const items=saleItemsOf(r).filter(x=>x.item);
+  title.textContent='🛒 '+(items.length>1?`အရောင်းဘောင်ချာ · ပစ္စည်း ${items.length} မျိုး`:'အရောင်း · '+(items[0]?.item||'ပစ္စည်း'));
+  const badge=document.createElement('span');badge.className='history-badge';badge.textContent=r.voided?'ပယ်ဖျက်ပြီး':'ရောင်းပြီး';
+  head.append(title,badge);box.append(head);
+  const detail=document.createElement('pre');detail.className='sale-invoice-details';detail.textContent=saleDetailsText(r);box.append(detail);
+  const meta=document.createElement('div');meta.className='history-meta';meta.textContent='ဘောင်ချာ ID: '+r.id;box.append(meta);
+  if(r.voided){const cancelled=document.createElement('div');cancelled.className='history-meta danger';cancelled.textContent='ဒီအရောင်းမှတ်တမ်းကို ပယ်ဖျက်ထားသည်။';box.append(cancelled);}
+  const actions=document.createElement('div');actions.className='view-actions';
+  if(!r.voided){
+   const edit=document.createElement('button');edit.textContent='ပြင်မယ်';edit.disabled=!synced||busy;edit.onclick=()=>openForm('sale',r);
+   const cancel=document.createElement('button');cancel.textContent='ပယ်ဖျက်မယ်';cancel.className='danger';cancel.disabled=!synced||busy;cancel.onclick=()=>voidRecord(r);
+   actions.append(edit,cancel);
+  }else actions.append(undoCancelButton(r));
+  const trash=document.createElement('button');trash.textContent='ဖျက်ပုံးထဲထည့်';trash.className='danger';trash.disabled=!synced||busy;trash.onclick=()=>moveToTrash(r);
+  actions.append(trash);box.append(actions);host.append(box);
+ }
+}
+
+
+function normalizeCustomerPhone(value){
+ return asciiDigits(value||'').replace(/[^\d]/g,'');
+}
+function customerKey(record){
+ const phone=normalizeCustomerPhone(record.phone);
+ if(phone.length>=7)return 'phone:'+phone;
+ const name=normalizeSearch(record.name||'');
+ return name?'name:'+name:'record:'+record.id;
+}
+function collectCustomers(){
+ const map=new Map();
+ for(const r of activeRecordList()){
+  if(r.kind!=='repair'&&r.kind!=='sale')continue;
+  const key=customerKey(r);
+  if(!map.has(key))map.set(key,{key,name:r.name||'အမည်မသိ',phone:r.phone||'',records:[],repairCount:0,saleCount:0,total:0,lastDate:r.date||''});
+  const c=map.get(key);
+  if(!c.name&&r.name)c.name=r.name;
+  if(!c.phone&&r.phone)c.phone=r.phone;
+  c.records.push(r);
+  if(r.kind==='repair')c.repairCount++;
+  if(r.kind==='sale'){c.saleCount++;if(!r.voided)c.total+=saleTotalOf(r);}
+  if(String(r.date||'')>String(c.lastDate||''))c.lastDate=r.date||'';
+ }
+ return [...map.values()].sort((a,b)=>String(b.lastDate).localeCompare(String(a.lastDate))||String(a.name).localeCompare(String(b.name)));
+}
+function openCustomers(){
+ $('home').hidden=true;$('editor').hidden=true;$('historyPage').hidden=true;$('recyclePage').hidden=true;$('receivedPage').hidden=true;$('deletedPage').hidden=true;$('salesPage').hidden=true;$('customerProfilePage').hidden=true;$('customerPage').hidden=false;
+ $('customerSearch').value='';renderCustomers();
+}
+function renderCustomers(){
+ const host=$('customerRecords');if(!host||$('customerPage').hidden)return;host.replaceChildren();
+ const all=collectCustomers(),q=normalizeSearch($('customerSearch').value);
+ const found=all.filter(c=>!q||searchMatchesText([c.name,c.phone,...c.records.map(r=>[r.model,r.issue,r.item,r.note].join(' ')).join(' ')].join(' '),q,c.phone));
+ $('customerSummary').textContent=`Customer ${all.length} ဦး · ယခုတွေ့ရှိ ${found.length} ဦး`;
+ $('customerCount').textContent=String(all.length);
+ if(!found.length){const p=document.createElement('p');p.className='history-empty';p.textContent='Customer မတွေ့ပါ။';host.append(p);return;}
+ for(const c of found){
+  const box=document.createElement('article');box.className='view-entry';
+  const name=document.createElement('strong');name.textContent=c.name||'အမည်မသိ';
+  const phone=document.createElement('p');phone.className='history-meta';phone.textContent=c.phone?'📞 '+c.phone:'ဖုန်းနံပါတ် မရှိသေးပါ';
+  const stats=document.createElement('p');stats.className='history-meta';stats.textContent=`Repair ${c.repairCount} ကြိမ် · Sales ${c.saleCount} ဘောင်ချာ · အရောင်းစုစုပေါင်း ${fmt(c.total)} Ks`;
+  const last=document.createElement('p');last.className='history-meta';last.textContent='နောက်ဆုံးမှတ်တမ်း: '+(c.lastDate||'ရက်စွဲမသိ');
+  const open=document.createElement('button');open.className='wide';open.textContent='Customer Profile ကြည့်ရန်';open.onclick=()=>openCustomerProfile(c.key);
+  box.append(name,phone,stats,last,open);host.append(box);
+ }
+}
+function openCustomerProfile(key){
+ const c=collectCustomers().find(x=>x.key===key);if(!c)return;
+ $('customerPage').hidden=true;$('customerProfilePage').hidden=false;
+ $('customerProfileTitle').textContent=c.name||'Customer Profile';
+ $('customerProfileSummary').textContent=[c.phone?'ဖုန်း: '+c.phone:'ဖုန်းနံပါတ် မရှိသေးပါ',`Repair ${c.repairCount} ကြိမ်`,`Sales ${c.saleCount} ဘောင်ချာ`,`အရောင်းစုစုပေါင်း ${fmt(c.total)} Ks`].join(' · ');
+ const host=$('customerProfileRecords');host.replaceChildren();
+ const records=[...c.records].sort((a,b)=>String(b.date).localeCompare(String(a.date))||timeMs(b.createdAt)-timeMs(a.createdAt));
+ if(!records.length){const p=document.createElement('p');p.className='history-empty';p.textContent='မှတ်တမ်း မရှိသေးပါ။';host.append(p);return;}
+ for(const r of records){
+  const box=document.createElement('article');box.className='view-entry';
+  const title=document.createElement('strong');title.textContent=r.kind==='repair'?'📱 Repair · '+(r.model||'ဖုန်း'):'🛒 Sales · '+(r.item||'အရောင်း');
+  const detail=document.createElement('p');detail.className='history-meta';
+  detail.textContent=r.kind==='repair'?`${r.date||''} · ${r.issue||''} · ${repairStatusLabel(r.repairStatus||'received')}${r.voided?' · ပယ်ဖျက်ထား':''}`:`${r.date||''} · ${fmt(saleTotalOf(r))} Ks${r.voided?' · ပယ်ဖျက်ထား':''}`;
+  const id=document.createElement('p');id.className='audit-id';id.textContent='Record ID: '+r.id;
+  box.append(title,detail,id);host.append(box);
+ }
+}
+
+function openHistory(){ $('home').hidden=true;$('editor').hidden=true;$('recyclePage').hidden=true;$('receivedPage').hidden=true;$('deletedPage').hidden=true;$('salesPage').hidden=true;$('customerPage').hidden=true;$('customerProfilePage').hidden=true;$('historyPage').hidden=false;renderHistory(); }
+
+$('search').oninput=render;$('clearSearch').onclick=()=>{$('search').value='';render();$('search').focus();};$('newRepair').onclick=()=>openForm('repair');$('newSale').onclick=()=>openForm('sale');$('openCustomers').onclick=openCustomers;$('customerBack').onclick=showHome;$('customerProfileBack').onclick=()=>{$('customerProfilePage').hidden=true;$('customerPage').hidden=false;renderCustomers();};$('customerSearch').addEventListener('input',renderCustomers);$('openHistory').onclick=openHistory;$('openSales').onclick=openSalesHistory;$('openRecycle').onclick=openRecycleBin;$('openReceived').onclick=openReceived;$('openDeleted').onclick=openDeleted;$('historyBack').onclick=showHome;$('recycleBack').onclick=showHome;$('receivedBack').onclick=showHome;$('deletedBack').onclick=showHome;$('salesBack').onclick=showHome;$('salesSearch').addEventListener('input',renderSalesHistory);$('salesSearch').addEventListener('search',renderSalesHistory);$('salesFrom').onchange=renderSalesHistory;$('salesTo').onchange=renderSalesHistory;$('clearSalesFilters').onclick=()=>{$('salesSearch').value='';$('salesFrom').value='';$('salesTo').value='';renderSalesHistory();};$('receivedSearch').oninput=renderReceived;$('deletedSearch').oninput=renderDeleted;$('recycleSearch').oninput=renderRecycleBin;$('historySearch').addEventListener('input',renderHistory);$('historySearch').addEventListener('search',renderHistory);$('historySearch').addEventListener('change',renderHistory);$('historyType').onchange=renderHistory;$('historyFrom').onchange=renderHistory;$('historyTo').onchange=renderHistory;$('clearHistoryFilters').onclick=()=>{$('historySearch').value='';$('historyType').value='all';$('historyFrom').value='';$('historyTo').value='';renderHistory();};$('back').onclick=()=>showHome();sale.oninput=updateTotal;$('saleItems').addEventListener('input',updateTotal);$('addSaleItem').onclick=()=>{addSaleItemRow({item:'',qty:1,price:''},true,true);};$('saleItems').addEventListener('click',e=>{const button=e.target.closest('.sale-item-remove');if(!button||button.disabled)return;button.closest('.sale-item-row').remove();renumberSaleItems();updateTotal();if(!$('editor').hidden&&!busy)formDirty=true;});repair.onsubmit=e=>save(e,'repair');sale.onsubmit=e=>save(e,'sale');
 for(const form of [repair,sale]){form.addEventListener('input',()=>{if(!$('editor').hidden&&!busy)formDirty=true;});form.addEventListener('change',()=>{if(!$('editor').hidden&&!busy)formDirty=true;});}
 $('issueSuggestions').addEventListener('click',e=>{const button=e.target.closest('button[data-issue]');if(!button)return;const field=repair.elements.issue,choice=button.dataset.issue,current=field.value.trim();if(!current)field.value=choice;else if(!current.toLowerCase().includes(choice.toLowerCase()))field.value=current+'; '+choice;formDirty=true;field.focus();});
 $('logout').onclick=async()=>{if(formDirty&&!confirm('မသိမ်းရသေးသော အချက်အလက်များ ပျောက်သွားနိုင်ပါသည်။ ထွက်မှာ သေချာပါသလား?'))return;try{await signOut(auth)}catch(err){$('notice').textContent=err.message}};
@@ -451,7 +559,7 @@ $('togglePassword').onclick=()=>showPassword(pw.type==='password');
 loginForm.onsubmit=async e=>{e.preventDefault();if(authBusy)return;setAuthBusy(true);clearAuthMessages();try{await signInWithEmailAndPassword(auth,loginForm.elements.email.value.trim(),pw.value);loginForm.reset();showPassword(false);}catch(err){$('loginError').textContent=['auth/invalid-credential','auth/wrong-password','auth/user-not-found'].includes(err.code)?'Email သို့မဟုတ် Password မမှန်ပါ။ ပြန်စစ်ပါ သို့မဟုတ် Password Reset လုပ်ပါ။':'ဝင်၍မရပါ — '+err.message;}finally{setAuthBusy(false);}};
 $('resetPassword').onclick=async()=>{if(authBusy)return;clearAuthMessages();const email=loginForm.elements.email;email.value=email.value.trim();if(!email.reportValidity())return;if(!confirm('ရိုက်ထားသော Email သို့ Password Reset Link ပို့မည်။ ဆက်လုပ်မလား?'))return;setAuthBusy(true);try{await sendPasswordResetEmail(auth,email.value);$('resetNotice').textContent='အကောင့်ရှိပါက Password Reset Email ပို့ပေးပါမည်။ Inbox နှင့် Spam ကို စစ်ပါ။';pw.value='';showPassword(false);}catch(err){if(err.code==='auth/user-not-found'){$('resetNotice').textContent='အကောင့်ရှိပါက Password Reset Email ပို့ပေးပါမည်။ Inbox နှင့် Spam ကို စစ်ပါ။';}else{$('loginError').textContent=err.code==='auth/too-many-requests'?'အကြိမ်များလွန်းပါသည်။ ခဏကြာမှ ပြန်စမ်းပါ။':'Password Reset မအောင်မြင်ပါ — '+err.message;}}finally{setAuthBusy(false);}};
 
-onAuthStateChanged(auth,user=>{session++;if(unsub)unsub();unsub=null;list=[];busy=false;setSync(false);$('search').value='';$('notice').textContent='';$('editor').hidden=true;$('home').hidden=true;$('historyPage').hidden=true;$('recyclePage').hidden=true;$('receivedPage').hidden=true;$('deletedPage').hidden=true;$('logout').hidden=true;$('login').hidden=true;if(!user){$('login').hidden=false;status('Sign in');return;}if(user.uid!==owner){$('loginError').textContent='Owner အကောင့်သာ အသုံးပြုနိုင်ပါသည်။';signOut(auth).catch(()=>{});return;}$('logout').hidden=false;$('loginError').textContent='';showHome();status('Syncing…');unsub=onSnapshot(records,{includeMetadataChanges:true},snap=>{list=snap.docs.map(d=>({...d.data(),id:d.id}));const ok=!snap.metadata.fromCache&&!snap.metadata.hasPendingWrites;setSync(ok);status(ok?'Cloud synced ✓':'Syncing / offline',ok?'ok':'');render();if(!$('historyPage').hidden)renderHistory();if(!$('recyclePage').hidden)renderRecycleBin();if(!$('receivedPage').hidden)renderReceived();if(!$('deletedPage').hidden)renderDeleted();},err=>{setSync(false);status('Sync failed','bad');$('notice').textContent='Firebase: '+err.message;render();if(!$('historyPage').hidden)renderHistory();if(!$('recyclePage').hidden)renderRecycleBin();if(!$('receivedPage').hidden)renderReceived();if(!$('deletedPage').hidden)renderDeleted();});},err=>{status('Sign-in error','bad');$('notice').textContent=err.message;});
-window.addEventListener('offline',()=>{setSync(false);status('Offline','bad');$('notice').textContent='အင်တာနက်မရှိပါ။ Cloud Sync ပြန်မရမချင်း Save / Edit / Delete မလုပ်နိုင်ပါ။ ရိုက်ထားသော Form ကို မသိမ်းရသေးလျှင် Refresh မလုပ်ပါနှင့်။';render();if(!$('historyPage').hidden)renderHistory();if(!$('recyclePage').hidden)renderRecycleBin();if(!$('receivedPage').hidden)renderReceived();if(!$('deletedPage').hidden)renderDeleted();});
+onAuthStateChanged(auth,user=>{session++;if(unsub)unsub();unsub=null;list=[];busy=false;setSync(false);$('search').value='';$('notice').textContent='';$('editor').hidden=true;$('home').hidden=true;$('historyPage').hidden=true;$('recyclePage').hidden=true;$('receivedPage').hidden=true;$('deletedPage').hidden=true;$('salesPage').hidden=true;$('logout').hidden=true;$('login').hidden=true;if(!user){$('login').hidden=false;status('Sign in');return;}if(user.uid!==owner){$('loginError').textContent='Owner အကောင့်သာ အသုံးပြုနိုင်ပါသည်။';signOut(auth).catch(()=>{});return;}$('logout').hidden=false;$('loginError').textContent='';showHome();status('Syncing…');unsub=onSnapshot(records,{includeMetadataChanges:true},snap=>{list=snap.docs.map(d=>({...d.data(),id:d.id}));const ok=!snap.metadata.fromCache&&!snap.metadata.hasPendingWrites;setSync(ok);status(ok?'Cloud synced ✓':'Syncing / offline',ok?'ok':'');$('customerCount').textContent=String(collectCustomers().length);render();if(!$('historyPage').hidden)renderHistory();if(!$('recyclePage').hidden)renderRecycleBin();if(!$('receivedPage').hidden)renderReceived();if(!$('deletedPage').hidden)renderDeleted();if(!$('salesPage').hidden)renderSalesHistory();if(!$('customerPage').hidden)renderCustomers();if(!$('customerProfilePage').hidden){const title=$('customerProfileTitle').textContent;const c=collectCustomers().find(x=>x.name===title);if(c)openCustomerProfile(c.key);}},err=>{setSync(false);status('Sync failed','bad');$('notice').textContent='Firebase: '+err.message;render();if(!$('historyPage').hidden)renderHistory();if(!$('recyclePage').hidden)renderRecycleBin();if(!$('receivedPage').hidden)renderReceived();if(!$('deletedPage').hidden)renderDeleted();if(!$('salesPage').hidden)renderSalesHistory();if(!$('customerPage').hidden)renderCustomers();});},err=>{status('Sign-in error','bad');$('notice').textContent=err.message;});
+window.addEventListener('offline',()=>{setSync(false);status('Offline','bad');$('notice').textContent='အင်တာနက်မရှိပါ။ Cloud Sync ပြန်မရမချင်း Save / Edit / Delete မလုပ်နိုင်ပါ။ ရိုက်ထားသော Form ကို မသိမ်းရသေးလျှင် Refresh မလုပ်ပါနှင့်။';render();if(!$('historyPage').hidden)renderHistory();if(!$('recyclePage').hidden)renderRecycleBin();if(!$('receivedPage').hidden)renderReceived();if(!$('deletedPage').hidden)renderDeleted();if(!$('salesPage').hidden)renderSalesHistory();});
 window.addEventListener('online',()=>{status('Syncing…');$('notice').textContent='အင်တာနက်ပြန်ရရှိပါပြီ။ Cloud Sync ပြီးသည်အထိ ခဏစောင့်ပါ။'});
 if('serviceWorker' in navigator)navigator.serviceWorker.register('./sw.js').catch(()=>{});

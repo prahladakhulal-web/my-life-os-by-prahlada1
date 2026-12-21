@@ -6,7 +6,7 @@ const firebaseConfig={apiKey:"AIzaSyDhGuz0ka9cX__e4xS-guwIkx24LMblYvE",authDomai
 const owner='vX4UlLCR5EQ7W8t1ki97dNZWLLr2';
 const app=initializeApp(firebaseConfig), auth=getAuth(app), db=getFirestore(app), records=collection(db,'users',owner,'v1records');
 
-const VERSION="V2.0",PRO=true,DEMO=false;
+const VERSION="V2.0.1",PRO=true,DEMO=false;
 
 // constants
 const brandList=['Mi','Redmi','Xiaomi','OPPO','vivo','Samsung','iPhone','Apple','realme','Huawei','HONOR','Infinix','TECNO','itel','POCO','OnePlus','Nokia','Motorola','Google Pixel','ASUS','Sony','Lenovo','Nothing','ZTE'];
@@ -499,7 +499,7 @@ function paint(){
  const r=byId.get(id);
  if(n==='ticket'||n==='receipt'){
   if(!r||r.deletedAt){body.append(info('မှတ်တမ်း မရှိတော့ပါ။'));return}
-  if(n==='receipt'&&live(r))return showPaper(receipt(r));
+  if(n==='receipt'&&live(r))return showReceipt(r);
   return detailTicket(r);
  }
  if(n==='customers'||n==='profile')return customerView();
@@ -852,17 +852,369 @@ function sheet(){
 
 // export
 // Public outputs are allowlisted. Internal notes, unit costs and the rest of the ledger stay private.
-function receipt(r){
- const rows=[r.kind==='sale'?'အရောင်းဘောင်ချာ':closed(r)?'ဖုန်းပြန်အပ် ဘောင်ချာ':'ဖုန်းလက်ခံ ဘောင်ချာ',
-  refCode(r)+'   ·   '+r.date,r.name,r.phone];
- if(r.kind==='sale')for(const x of saleItemsOf(r))rows.push(x.item+'   '+fmt(x.qty)+' × '+fmt(x.price)+'   '+money(x.qty*x.price));
- else rows.push(r.model,r.issue,repairStatusLabel(repairStatusValue(r)),r.closedDate?'ပြန်အပ်ရက် '+r.closedDate:'');
- rows.push('ကျသင့်ငွေ   '+(charge(r)==null?'မသတ်မှတ်ရသေး':money(charge(r))));
- if(tracked(r))rows.push('ပေးပြီးငွေ   '+money(paid(r)),due(r)!=null?'ကျန်ငွေ   '+money(due(r)):'');
- else rows.push('ယခင်ငွေရှင်းမှု မသိရသေးပါ။');
- if(r.warranty)rows.push('အာမခံ   '+r.warranty);
- if(shop.footer)rows.push('\n'+shop.footer);
- return rows.filter(Boolean).join('\n');
+// Customer receipts. All renderers consume this allowlist. Never export an entire ticket.
+function receiptModel(r){
+ const sale=r.kind==='sale',done=!sale&&closed(r);
+ const total=charge(r),received=paid(r),balance=due(r);
+ const methods=[...new Set((r.paymentLog||[]).filter(p=>p.amount>0).map(p=>methodLabel(p.method)))];
+ const status=received==null?'ငွေရှင်းမှု မသိရသေး':total==null?(received>0?'စရံပေးပြီး':'ပြင်ခ မသတ်မှတ်ရသေး'):
+    balance===0?'ငွေရှင်းပြီး':balance<0?'ပိုပေးထားသည်':received?'တစ်စိတ်တစ်ပိုင်း ပေးပြီး':'ငွေပေးရန်ကျန်';
+ const rows=sale?saleItemsOf(r).map(x=>({item:x.item,qty:x.qty,price:x.price,amount:x.qty*x.price})):[];
+ const fields=sale?[]:[['ဖုန်းအမျိုးအစား',r.model],['ပြဿနာ',r.issue],['အခြေအနေ',repairStatusLabel(repairStatusValue(r)).split(' (')[0]],
+  ['ပြန်အပ်ရက်',done?r.closedDate:'']].filter(x=>x[1]);
+ return {
+  store:String(shop.name||'').trim()||'MY LIFE OS',contact:cleanPhone(shop.phone),address:String(shop.address||'').trim(),
+  heading:sale?'အရောင်းဘောင်ချာ':done?'ဖုန်းပြန်အပ်ဘောင်ချာ':'ဖုန်းလက်ခံဘောင်ချာ',
+  english:sale?'SALES RECEIPT':done?'DEVICE RETURN':'SERVICE RECEIPT',
+  code:refCode(r),date:r.date||'—',customer:String(r.name||'').trim(),phone:cleanPhone(r.phone),
+  customerLabel:sale?'ဝယ်ယူသူ':'အပ်နှံသူ',sale,fields,rows,total,received,balance,status,
+  method:received>0&&methods.length?methods.join(' / '):'',
+  warranty:String(r.warranty||'').trim(),footer:String(shop.footer||'').trim()||'အားပေးမှုအတွက် ကျေးဇူးတင်ပါတယ်။'
+ };
+}
+function receiptText(m){
+ const lines=[m.store,m.contact,m.address,'\n'+m.heading,m.code+'  ·  '+m.date,
+  m.customer?m.customerLabel+'  '+m.customer:'',m.phone?'ဖုန်း  '+m.phone:''];
+ if(m.sale)m.rows.forEach((x,i)=>lines.push('\n'+(i+1)+'. '+x.item,fmt(x.qty)+' × '+money(x.price)+' = '+money(x.amount)));
+ else for(const [k,v] of m.fields)lines.push(k+'  '+v);
+ lines.push('\nကျသင့်ငွေ  '+(m.total==null?'မသတ်မှတ်ရသေး':money(m.total)));
+ if(m.received!=null)lines.push((m.total==null?'စရံငွေ':'ပေးပြီးငွေ')+'  '+money(m.received));
+ if(m.balance!=null)lines.push((m.balance<0?'ပိုပေးငွေ':'ကျန်ငွေ')+'  '+money(Math.abs(m.balance)));
+ lines.push([m.status,m.method].filter(Boolean).join(' · '));
+ if(m.warranty)lines.push('\nအာမခံ  '+m.warranty);
+ lines.push('\n'+m.footer);
+ return lines.filter(Boolean).join('\n');
+}
+function receipt(r){return receiptText(receiptModel(r))}
+
+// Shared vector page layout for the screen, print, PDF and image export.
+// Measure with the device's own Myanmar typeface and wrap long words by grapheme.
+const slipFont='Inter, "Segoe UI", Arial, "Myanmar Text", "Noto Sans Myanmar", "Myanmar Sangam MN", sans-serif';
+function receiptPages(m,roll=false,ctx=document.createElement('canvas').getContext('2d')){
+ const W=roll?360:760,M=roll?14:36,R=W-M,C=R-M,limit=roll?1220:1020;
+ const navy=roll?'#111111':'#132840',ink=roll?'#000000':'#172f49',muted=roll?'#222222':'#53687d';
+ const rule=roll?'#606060':'#d6e0e8',accent=roll?'#111111':'#e3ad42',soft=roll?'#ffffff':'#f2f6fa';
+ const yes=m.balance===0,unknown=m.balance==null;
+ const tone=roll?'#111111':yes?'#087352':unknown?navy:'#954709';
+ const tint=roll?'white':yes?'#e4f6ef':unknown?'#eaf0f6':'#fff1dc';
+ const widths=new Map(),pages=[];
+ const seg=typeof Intl.Segmenter==='function'?new Intl.Segmenter('my',{granularity:'grapheme'}):null;
+ const wordSeg=typeof Intl.Segmenter==='function'?new Intl.Segmenter('my',{granularity:'word'}):null;
+ let ops=[],y=0,table=false;
+ function measure(s,sz,w){
+  const key=[sz,w,s].join('|');
+  if(!widths.has(key)){
+   ctx.font=w+' '+sz+'px '+slipFont;
+   widths.set(key,ctx.measureText(s).width);
+  }
+  return widths.get(key);
+ }
+ function wrap(raw,max,sz=17,w=400){
+  const lines=[];
+  for(const p of String(raw??'').split(/\r?\n/)){
+   if(!p.trim()){lines.push('');continue}
+   let run='';
+   const add=x=>{
+    if(run&&measure(run+x,sz,w)>max*.965){lines.push(run.trimEnd());run=''}
+    run+=run?x:x.trimStart();
+   };
+   const tokens=wordSeg?Array.from(wordSeg.segment(p),x=>x.segment):p.split(/(\s+)/);
+   for(const part of tokens){
+    if(measure(part,sz,w)<=max*.965){add(part);continue}
+    const units=seg?Array.from(seg.segment(part),x=>x.segment):Array.from(part);
+    for(const unit of units)add(unit);
+   }
+   if(run)lines.push(run.trimEnd());
+  }
+  return lines.length?lines:[''];
+ }
+ function draw(tag,attrs,content){ops.push({tag,attrs,content})}
+ function rect(x,y,width,height,fill,rx=0){draw('rect',{x,y,width,height,fill,rx,stroke:'none'})}
+ function line(x,a,b,c,color=rule,weight=1){draw('line',{x1:x,y1:a,x2:b,y2:c,stroke:color,'stroke-width':weight})}
+ function art(d,stroke,size,x,b,scale=1){
+  draw('path',{d,transform:'translate('+x+' '+b+') scale('+scale+')',fill:'none',stroke,'stroke-width':size,'stroke-linecap':'round','stroke-linejoin':'round'});
+ }
+ function text(raw,x,baseline,sz=17,w=400,fill=ink,align='start',max=0,extra=0){
+  const s=String(raw??'');if(!s)return;
+  const natural=measure(s,sz,w)+extra*s.length;
+  const size=max&&natural>max?Math.max(1,Math.floor(sz*max/natural*10)/10):sz;
+  const attrs={x,y:baseline,fill,stroke:'none','font-family':slipFont,'font-size':size,'font-weight':w,'text-anchor':align};
+  if(extra)attrs['letter-spacing']=extra;
+  draw('text',attrs,s);
+ }
+ function right(s,x,y,sz,w,fill,max){text(s,x,y,sz,w,fill,'end',max)}
+ function mid(s,x,y,sz,w,fill,max){text(s,x,y,sz,w,fill,'middle',max)}
+ function addPage(){
+  pages.push({width:W,height:Math.ceil(y)+(roll?28:38),ops});
+  ops=[];table=false;
+ }
+ function more(){
+  addPage();
+  rect(0,0,W,roll?2:5,navy);rect(M,0,roll?50:115,roll?2:5,accent);
+  text(m.store,M,34,roll?16:20,700,navy,'start',C*.53);
+  right(m.code,R,34,roll?14:17,700,navy,C*.42);
+  line(M,52,R,52);y=64;
+ }
+ function need(h){if(y+h>limit)more()}
+ function paragraph(lines,x,step,sz,w,color,max){
+  for(const s of lines){need(step+2);text(s,x,y+sz,sz,w,color,'start',max);y+=step}
+ }
+ function top(){
+  if(roll){
+   y=8;
+   for(const s of wrap(m.store,C,23,700)){mid(s,W/2,y+24,23,700,navy,C);y+=34}
+   for(const s of [m.contact,m.address].filter(Boolean)){
+    for(const z of wrap(s,C,15)){mid(z,W/2,y+15,15,400,ink,C);y+=25}
+   }
+   line(M,y+4,R,y+4,ink,1.5);y+=15;
+   mid(m.heading,W/2,y+17,18,700,ink,C);y+=34;
+   text(m.code,M,y+15,15,700,ink,'start',C*.55);right(m.date,R,y+15,15,400,ink,C*.41);
+   y+=28;
+   if(m.customer||m.phone)paragraph(wrap([m.customer,m.phone].filter(Boolean).join('  ·  '),C,16,700),M,28,16,700,ink,C);
+   y+=6;return;
+  }
+  rect(0,0,W,7,navy);rect(0,0,175,7,accent);
+  rect(M,33,57,57,navy,14);
+  art('M14 0H4Q0 0 0 4V29Q0 33 4 33H17Q21 33 21 29V13M8 28H13','#fff',2.4,M+16,46);
+  art('M0 6H12M6 0V12', '#ffcf73',2.6,M+32,40);
+  text(m.english,R,51,12,700,muted,'end',241,1.6);
+  right(m.heading,R,84,23,700,navy,256);
+  const sx=M+72,sw=C-72-260;
+  y=32;
+  const titleSize=measure(m.store,29,700)>sw?23:29;
+  for(const s of wrap(m.store,sw,titleSize,700)){text(s,sx,y+titleSize,titleSize,700,navy,'start',sw);y+=titleSize+13}
+  if(m.contact){
+   art('M4 1H7L9 6L6 8Q8 13 13 15L15 12L20 14V17Q20 20 16 20Q3 17 1 5Q1 1 4 1Z',muted,1.8,sx,y+3,.76);
+   paragraph(wrap(m.contact,sw-24,16),sx+23,25,16,400,muted,sw-24);
+  }
+  y=Math.max(y,94);
+  if(m.address){
+   art('M10 21Q2 13 2 8A8 8 0 1 1 18 8Q18 13 10 21ZM13 8A3 3 0 1 1 7 8A3 3 0 1 1 13 8',muted,1.8,sx,y+3,.76);
+   paragraph(wrap(m.address,C-97,15),sx+23,25,15,400,muted,C-97);
+  }
+  y+=16;line(M,y,R,y);y+=21;
+  const base=y;
+  text(m.customerLabel,M,base+14,15,400,muted);
+  text('ဘောင်ချာအမှတ်',R-274,base+18,15,400,muted);
+  right(m.code,R,base+18,17,700,navy,150);
+  text(m.sale?'ရက်စွဲ':'လက်ခံရက်',R-274,base+51,15,400,muted);
+  right(m.date,R,base+51,17,400,navy,150);
+  y+=28;
+  if(m.customer)paragraph(wrap(m.customer,C-304,20,700),M,32,20,700,ink,C-304);
+  if(m.phone||!m.customer)paragraph(wrap(m.phone||'—',C-304,16),M,26,16,400,muted,C-304);
+  y=Math.max(y,base+64)+17;
+ }
+ function tableHeader(){
+  if(roll){
+   line(M,y,R,y,ink,1.4);text('ပစ္စည်းနှင့် အရေအတွက်',M,y+24,15,700,ink,'start',205);
+   right('တန်ဖိုး (Ks)',R,y+24,15,700,ink,115);line(M,y+36,R,y+36,ink);y+=36;
+  }else{
+   rect(M,y,C,49,navy,7);const base=y+31;
+   mid('စဉ်',M+24,base,15,700,'#fff',32);
+   text('ပစ္စည်းအမည်',M+54,base,16,700,'#fff');
+   mid('အရေအတွက်',M+357,base,15,700,'#fff',102);
+   right('တစ်ခုဈေး',M+520,base,15,700,'#fff',104);
+   right('တန်ဖိုး (Ks)',R-16,base,15,700,'#fff',132);y+=49;
+  }
+  table=true;
+ }
+ function itemRow(x,i){
+  const itemWidth=roll?C:237,sz=roll?16:17;
+  const names=wrap(x.item||'—',itemWidth,sz,roll?700:400),step=roll?26:28;
+  let h=(roll?47:26)+step*names.length;
+  need(h+(table?0:55));
+  if(!table)tableHeader();
+  if(roll){
+   for(const s of names){text(s,M,y+24,sz,700,ink,'start',C);y+=step}
+   text(fmt(x.qty)+' × '+fmt(x.price),M,y+25,15,400,ink,'start',C*.53);
+   right(fmt(x.amount),R,y+25,17,700,navy,C*.45);
+   y+=39;
+  }else{
+   const baseline=y+33;
+   mid(i+1,M+24,baseline,15,400,muted,38);
+   names.forEach((s,j)=>text(s,M+54,baseline+j*step,sz,400,ink,'start',itemWidth));
+   mid(fmt(x.qty),M+357,baseline,17,400,ink,96);
+   right(fmt(x.price),M+520,baseline,17,400,ink,110);
+   right(fmt(x.amount),R-16,baseline,17,700,navy,132);
+   y+=h;
+  }
+  line(M,y,R,y);
+ }
+ function jobRows(){
+  const cap=roll?16:17,lw=roll?118:178;
+  function labelBar(){
+   if(!roll){rect(M,y,C,46,navy,7);text('ဖုန်းပြင်ဆင်မှု အချက်အလက်',M+17,y+29,16,700,'#fff');y+=46}
+   else line(M,y,R,y,ink);
+  }
+  labelBar();
+  for(const [k,v] of m.fields){
+   const ww=C-lw-(roll?0:18),lines=wrap(v,ww,cap,400);
+   let a=0;
+   while(a<lines.length){
+    if(y+59>limit){more();labelBar()}
+    const take=Math.min(lines.length-a,Math.max(1,Math.floor((limit-y-21)/29)));
+    text(k,M+(roll?0:16),y+29,roll?14:16,400,muted,'start',lw-(roll?9:27));
+    for(let j=0;j<take;j++)text(lines[a+j],M+lw,y+29+j*29,cap,400,ink,'start',ww);
+    a+=take;y+=21+take*29;line(M,y,R,y);
+   }
+  }
+ }
+ function summary(){
+  const amounts=[['ကျသင့်ငွေ',m.total==null?'မသတ်မှတ်ရသေး':money(m.total)]];
+  if(m.received!=null)amounts.push([m.total==null?'စရံငွေ':'ပေးပြီးငွေ',money(m.received)]);
+  if(!unknown)amounts.push([m.balance<0?'ပိုပေးငွေ':'ကျန်ငွေ',money(Math.abs(m.balance))]);
+  need((roll?77:29)+Math.max(88,amounts.length*39));
+  const x=roll?M:R-342,end=roll?R:R-16;
+  y+=18;
+  if(!roll){
+   rect(M,y+2,Math.min(244,Math.max(147,68+measure(m.status,16,700))),47,tint,23);
+   if(yes){
+    art('M20 10A10 10 0 1 1 0 10A10 10 0 1 1 20 10M5 10L9 14L15 6',tone,2,M+17,y+15);
+   }else{
+    art('M20 10A10 10 0 1 1 0 10A10 10 0 1 1 20 10M10 4V10L15 13',tone,2,M+17,y+15);
+   }
+   text(m.status,M+48,y+31,16,700,tone,'start',177);
+   if(m.method){text('ပေးချေပုံ',M+2,y+82,15,400,muted,'start',83);text(m.method,M+90,y+82,16,700,ink,'start',201)}
+  }
+  const origin=y;
+  amounts.forEach(([k,v],i)=>{
+   const emphasis=!i||i===2;
+   if(i===2){line(x,y+1,end,y+1,rule);y+=9}
+   const color=i===2?tone:emphasis?ink:muted;
+   text(k,x,y+22,roll?15:16,emphasis?700:400,color,'start',roll?102:123);
+   right(v,end,y+22,emphasis?(roll?20:23):18,emphasis?700:400,color,roll?217:194);
+   y+=roll?33:35;
+  });
+  if(roll){
+   mid([m.status,m.method].filter(Boolean).join(' · '),W/2,y+23,16,700,ink,C);y+=38;
+  }else y=Math.max(y,origin+(m.method?98:63));
+  y+=8;
+ }
+ function endNotes(){
+  const pad=roll?0:18,iconSpace=roll?0:36;
+  if(m.warranty){
+   const space=C-pad*2-iconSpace,sz=roll?15:16,parts=wrap(m.warranty,space,sz);
+   const ht=parts.length*27+61;
+   need(ht+8);
+   if(!roll){
+    rect(M,y,C,ht,soft,9);
+    art('M11 1L21 5V12Q21 20 11 25Q1 20 1 12V5ZM6 12L10 16L16 9',navy,1.9,M+18,y+16,.96);
+   }else line(M,y,R,y,ink);
+   text('အာမခံ',M+pad+iconSpace,y+32,16,700,ink);
+   y+=43;
+   paragraph(parts,M+pad+iconSpace,27,sz,400,ink,space);y+=18;
+  }
+  const sz=roll?14:15,lines=wrap(m.footer,C-(roll?0:14),sz);
+  need(27*lines.length+36);y+=17;
+  line(M,y,R,y,rule);
+  if(!roll)rect(W/2-29,y-1,58,3,accent);
+  y+=16;
+  for(const s of lines){mid(s,W/2,y+sz,sz,400,muted,C);y+=27}
+  y+=2;
+ }
+ top();
+ if(m.sale)m.rows.forEach(itemRow);else jobRows();
+ summary();endNotes();addPage();
+ for(const [i,p] of pages.entries()){
+  if(pages.length>1){
+   ops=p.ops;
+   right((i+1)+' / '+pages.length,R,p.height-11,roll?12:13,400,muted);
+   if(i+1<pages.length)text(m.code,M,p.height-11,roll?12:13,400,muted);
+  }
+  p.ops.unshift({tag:'rect',attrs:{width:W,height:p.height,fill:'#ffffff',stroke:'none'}});
+ }
+ return pages;
+}
+// Escape XML text and attributes before creating the self-contained vector.
+function voucherXML(s){
+ const special={'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&apos;'};
+ return String(s).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g,'').replace(/[&<>"']/g,k=>special[k]);
+}
+function receiptSVG(page,title){
+ const {width,height,ops}=page;
+ const parts=ops.map(({tag,attrs,content})=>{
+  const attr=Object.entries(attrs).map(([k,v])=>k+'="'+voucherXML(v)+'"').join(' ');
+  return '<'+tag+' '+attr+(content==null?'/>':'>'+voucherXML(content)+'</'+tag+'>');
+ });
+ return '<svg xmlns="http://www.w3.org/2000/svg" width="'+width+'" height="'+height+'" viewBox="0 0 '+width+' '+height+'" role="img" class="ml-slip"><title>'+voucherXML(title)+'</title>'+parts.join('')+'</svg>';
+}
+function vectorReceipt(page,title){
+ const ns='http://www.w3.org/2000/svg';
+ const make=(type,attrs,txt)=>{
+  const node=document.createElementNS(ns,type);
+  for(const [k,v] of Object.entries(attrs))node.setAttribute(k,String(v));
+  if(txt!=null)node.textContent=txt;
+  return node;
+ };
+ const root=make('svg',{xmlns:ns,width:page.width,height:page.height,viewBox:'0 0 '+page.width+' '+page.height,role:'img',class:'ml-slip','aria-label':title});
+ root.append(make('title',{},title));
+ for(const item of page.ops)root.append(make(item.tag,item.attrs,item.content));
+ return root;
+}
+async function voucherPNG(page,title){
+ const canvas=document.createElement('canvas'),scale=page.width===360?4:3;
+ canvas.width=page.width*scale;canvas.height=page.height*scale;
+ const raw=receiptSVG(page,title).replace('width="'+page.width+'" height="'+page.height+'"','width="'+canvas.width+'" height="'+canvas.height+'"');
+ const url=URL.createObjectURL(new Blob([raw],{type:'image/svg+xml;charset=utf-8'}));
+ try{
+  const img=new Image();
+  await new Promise((resolve,reject)=>{img.onload=resolve;img.onerror=reject;img.src=url});
+  canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height);
+  return await new Promise((resolve,reject)=>canvas.toBlob(b=>b?resolve(b):reject(Error('PNG')),'image/png'));
+ }finally{URL.revokeObjectURL(url);canvas.width=canvas.height=0}
+}
+function stageReceipt(){
+ const nodes=Array.from(document.querySelectorAll('#body .ml-page .ml-slip'));
+ if(!nodes.length)return;
+ $('printArea').replaceChildren(...nodes.map(node=>div('ml-print',node.cloneNode(true))));
+}
+window.addEventListener('beforeprint',stageReceipt);
+function showReceipt(r){
+ const model=receiptModel(r),full=receiptText(model),title=model.store+' · '+model.code;
+ const size=view.receiptSize||'A5',roll=size==='80',pages=receiptPages(model,roll);
+ const host=div('ml-wrap'),bar=div('ml-bar'),opts=div('ml-options');
+ for(const [key,caption] of [['A5','A5'],['A4','A4'],['80','80 mm']]){
+  const b=btn(caption,()=>{view.receiptSize=key;paint()},key===size?'ml-chosen':'');
+  b.setAttribute('aria-pressed',String(key===size));opts.append(b);
+ }
+ opts.setAttribute('aria-label','စာရွက်အရွယ်');opts.setAttribute('role','group');
+ const policy=el('style');
+ const pageHeight=Math.ceil(Math.max(...pages.map(p=>p.height))*72/360)+6;
+ const spec=roll?'size:80mm '+pageHeight+'mm;margin:2mm 4mm':size==='A4'?'size:A4 portrait;margin:12mm':'size:A5 portrait;margin:8mm';
+ policy.textContent='@media print{@page{'+spec+'}#printArea .ml-print{width:'+(roll?72:size==='A4'?186:132)+'mm}}';
+ bar.append(opts,btn('Print / PDF',()=>{stageReceipt();window.print()},'primary'));
+ host.append(policy,bar);
+ const fileName=i=>model.code+(pages.length>1?'-'+(i+1):'')+'.png';
+ const savePNG=async i=>{
+  try{
+   const image=await voucherPNG(pages[i],title);
+   if(!host.isConnected)return;
+   download(fileName(i),image,'image/png');
+  }catch{notify('PNG ဖိုင်မထုတ်နိုင်ပါ။ Print / PDF ဖြင့် သိမ်းနိုင်ပါတယ်။',true)}
+ };
+ const copy=async()=>{
+  try{await navigator.clipboard.writeText(full);notify('ဘောင်ချာစာသား ကူးပြီးပါပြီ။')}
+  catch{prompt('ဘောင်ချာစာသားကို ကူးပါ။',full)}
+ };
+ const share=async()=>{
+  try{
+   if(pages.length===1&&navigator.canShare&&typeof File==='function'){
+    let file;
+    try{file=new File([await voucherPNG(pages[0],title)],fileName(0),{type:'image/png'})}catch{}
+    if(!host.isConnected)return;
+    if(file&&navigator.canShare({files:[file]})){await navigator.share({title,files:[file]});return}
+   }
+   await navigator.share({title,text:full});
+  }catch(e){if(e.name!=='AbortError')notify('မျှဝေ၍ မရပါ။ PNG သိမ်းပြီး ပို့နိုင်ပါတယ်။',true)}
+ };
+ pages.forEach((page,i)=>{
+  const sheet=div('ml-page'+(roll?' ml-roll':''),vectorReceipt(page,title));
+  host.append(sheet);
+  if(pages.length>1)host.append(btn('စာမျက်နှာ '+(i+1)+' / '+pages.length+' · PNG သိမ်းမယ်',()=>savePNG(i),'ml-each'));
+ });
+ const actions=div('ml-actions',pages.length===1?btn('PNG သိမ်းမယ်',()=>savePNG(0)):null,btn('စာသားကူးမယ်',copy),navigator.share?btn('မျှဝေမယ်',share):null);
+ host.append(actions,info(roll?'ပရင်တာမှာ 80 mm စာရွက်ကို ရွေးပါ။':'ဖောက်သည် အချက်အလက်ပါလို့ မမျှဝေမီ လက်ခံမယ့်သူကို စစ်ပါ။'));
+ host.append(el('pre','ml-a11y',full));body.append(host);
 }
 function catalogue(){
  const items=products.filter(r=>r.showInCatalog===true&&r.stock>0);

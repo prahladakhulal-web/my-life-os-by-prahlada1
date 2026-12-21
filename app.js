@@ -6,7 +6,7 @@ const firebaseConfig={apiKey:"AIzaSyDhGuz0ka9cX__e4xS-guwIkx24LMblYvE",authDomai
 const owner='vX4UlLCR5EQ7W8t1ki97dNZWLLr2';
 const app=initializeApp(firebaseConfig), auth=getAuth(app), db=getFirestore(app), records=collection(db,'users',owner,'v1records');
 
-const VERSION="V2.0.1",PRO=true,DEMO=false;
+const VERSION="V2.0.2",PRO=true,DEMO=false;
 
 // constants
 const brandList=['Mi','Redmi','Xiaomi','OPPO','vivo','Samsung','iPhone','Apple','realme','Huawei','HONOR','Infinix','TECNO','itel','POCO','OnePlus','Nokia','Motorola','Google Pixel','ASUS','Sony','Lenovo','Nothing','ZTE'];
@@ -863,7 +863,8 @@ function receiptModel(r){
  const fields=sale?[]:[['ဖုန်းအမျိုးအစား',r.model],['ပြဿနာ',r.issue],['အခြေအနေ',repairStatusLabel(repairStatusValue(r)).split(' (')[0]],
   ['ပြန်အပ်ရက်',done?r.closedDate:'']].filter(x=>x[1]);
  return {
-  store:String(shop.name||'').trim()||'MY LIFE OS',contact:cleanPhone(shop.phone),address:String(shop.address||'').trim(),
+  store:String(shop.name||'').trim()||'MY LIFE OS',trade:'ဖုန်းအမျိုးမျိုးပြုပြင် ရောင်းဝယ်ရေး',
+  contact:cleanPhone(shop.phone),address:String(shop.address||'').trim(),
   heading:sale?'အရောင်းဘောင်ချာ':done?'ဖုန်းပြန်အပ်ဘောင်ချာ':'ဖုန်းလက်ခံဘောင်ချာ',
   english:sale?'SALES RECEIPT':done?'DEVICE RETURN':'SERVICE RECEIPT',
   code:refCode(r),date:r.date||'—',customer:String(r.name||'').trim(),phone:cleanPhone(r.phone),
@@ -873,7 +874,7 @@ function receiptModel(r){
  };
 }
 function receiptText(m){
- const lines=[m.store,m.contact,m.address,'\n'+m.heading,m.code+'  ·  '+m.date,
+ const lines=[m.store,m.trade,m.contact,m.address,'\n'+m.heading,m.code+'  ·  '+m.date,
   m.customer?m.customerLabel+'  '+m.customer:'',m.phone?'ဖုန်း  '+m.phone:''];
  if(m.sale)m.rows.forEach((x,i)=>lines.push('\n'+(i+1)+'. '+x.item,fmt(x.qty)+' × '+money(x.price)+' = '+money(x.amount)));
  else for(const [k,v] of m.fields)lines.push(k+'  '+v);
@@ -886,6 +887,22 @@ function receiptText(m){
  return lines.filter(Boolean).join('\n');
 }
 function receipt(r){return receiptText(receiptModel(r))}
+
+// Two paths implement the phone and open spanner in the shop's mark. The same
+// geometry goes into the DOM and standalone SVG. No network or font dependency.
+const slipEmblem=[
+ ['#112c46','M965 385V249C965 162 896 94 809 94H390C304 94 236 163 236 249V997Q236 1037 264 1066L334 1138C364 1169 406 1169 441 1135C418 1109 421 1068 446 1041L574 899Q541 899 509 930L384 1054L315 980V290C315 257 340 233 372 233H827C859 233 884 258 884 290V404Q923 385 965 385ZM528 153H689A16.5 16.5 0 0 1 689 186H528A16.5 16.5 0 0 1 528 153Z'],
+ ['#e29a21','M992 421C999 423 999 429 994 434L902 523Q881 544 900 564L945 608Q963 625 979 606L1063 503Q1071 493 1078 505C1114 566 1104 645 1045 694Q983 746 904 731Q895 729 890 736L535 1131C509 1160 469 1164 441 1135C418 1109 421 1068 446 1041L786 658Q794 648 789 635C739 510 862 383 992 421ZM476 1072A32 32 0 1 0 540 1072A32 32 0 1 0 476 1072Z']
+];
+function slipMark(cx,top,height,mono,watermark=false){
+ const scale=height/1067;
+ const transform='translate('+cx+' '+top+') scale('+scale+') translate(-668 -94)';
+ return slipEmblem.map(([ink,d])=>({tag:'path',attrs:{
+  d,transform,fill:mono?'#111111':ink,'fill-rule':'evenodd',stroke:'none',
+  opacity:watermark?0.10:1,'aria-hidden':'true','pointer-events':'none',
+  class:watermark?'ml-watermark':'ml-emblem'
+ }}));
+}
 
 // Shared vector page layout for the screen, print, PDF and image export.
 // Measure with the device's own Myanmar typeface and wrap long words by grapheme.
@@ -900,7 +917,7 @@ function receiptPages(m,roll=false,ctx=document.createElement('canvas').getConte
  const widths=new Map(),pages=[];
  const seg=typeof Intl.Segmenter==='function'?new Intl.Segmenter('my',{granularity:'grapheme'}):null;
  const wordSeg=typeof Intl.Segmenter==='function'?new Intl.Segmenter('my',{granularity:'word'}):null;
- let ops=[],y=0,table=false;
+ let ops=[],y=0,table=false,stamp=null,headerEnd=0;
  function measure(s,sz,w){
   const key=[sz,w,s].join('|');
   if(!widths.has(key)){
@@ -944,16 +961,46 @@ function receiptPages(m,roll=false,ctx=document.createElement('canvas').getConte
  }
  function right(s,x,y,sz,w,fill,max){text(s,x,y,sz,w,fill,'end',max)}
  function mid(s,x,y,sz,w,fill,max){text(s,x,y,sz,w,fill,'middle',max)}
+ // Burmese marks can extend well below the baseline. Reserve their ink bounds.
+ function storeTitle(sz){
+  const myanmar=/[\u1000-\u109f\uaa60-\uaa7f\ua9e0-\ua9ff]/u.test(m.store);
+  const pad=roll?14:18;
+  if(myanmar)y+=roll?5:4;
+  for(const s of wrap(m.store,C,sz,700)){
+   mid(s,W/2,y+sz,sz,700,navy,C);
+   ctx.font='700 '+sz+'px '+slipFont;
+   const descent=Math.max(ctx.measureText(s).actualBoundingBoxDescent||0,myanmar?sz*.5:0);
+   y+=sz+Math.max(pad,Math.ceil(descent)+(roll?10:13));
+  }
+ }
+ function tradeLine(b,compact=false){
+  const sz=roll?14:compact?14:17;
+  const cap=roll?C-6:C-125;
+  mid(m.trade,W/2,b,sz,700,navy,cap);
+  if(!roll){
+   const dx=Math.min(measure(m.trade,sz,700),cap)/2+16;
+   for(const side of [-1,1])line(W/2+side*dx,b-6,W/2+side*(dx+34),b-6,accent,2);
+  }
+ }
  function addPage(){
+  // A single decoration per sheet, even if only rows or a note are carried over.
+  if(!stamp){
+   const h=Math.min(roll?92:132,Math.max(32,y-headerEnd-8));
+   stamp=slipMark(W/2,Math.max(headerEnd,y-h-5),h,roll,true);
+  }
+  const panel=ops.findIndex(op=>!roll&&op.tag==='rect'&&op.attrs.fill===soft);
+  ops.splice(panel+1,0,...stamp);
   pages.push({width:W,height:Math.ceil(y)+(roll?28:38),ops});
-  ops=[];table=false;
+  ops=[];table=false;stamp=null;
  }
  function more(){
   addPage();
-  rect(0,0,W,roll?2:5,navy);rect(M,0,roll?50:115,roll?2:5,accent);
-  text(m.store,M,34,roll?16:20,700,navy,'start',C*.53);
-  right(m.code,R,34,roll?14:17,700,navy,C*.42);
-  line(M,52,R,52);y=64;
+  rect(0,0,W,roll?2:5,navy);rect(W/2-54,0,108,roll?2:5,accent);
+  mid(m.store,W/2,32,roll?16:20,700,navy,C);
+  ops.push(...slipMark(W/2,52,33,roll));
+  right(m.code,R,74,roll?14:17,700,navy,C*.39);
+  tradeLine(110,true);
+  line(M,126,R,126);y=137;headerEnd=126;
  }
  function need(h){if(y+h>limit)more()}
  function paragraph(lines,x,step,sz,w,color,max){
@@ -961,38 +1008,57 @@ function receiptPages(m,roll=false,ctx=document.createElement('canvas').getConte
  }
  function top(){
   if(roll){
-   y=8;
-   for(const s of wrap(m.store,C,23,700)){mid(s,W/2,y+24,23,700,navy,C);y+=34}
+   y=9;storeTitle(23);
+   ops.push(...slipMark(W/2,y,43,true));y+=52;
+   tradeLine(y+15);y+=32;
    for(const s of [m.contact,m.address].filter(Boolean)){
     for(const z of wrap(s,C,15)){mid(z,W/2,y+15,15,400,ink,C);y+=25}
    }
-   line(M,y+4,R,y+4,ink,1.5);y+=15;
+   line(M,y+4,R,y+4,ink,1.5);y+=15;headerEnd=y;
    mid(m.heading,W/2,y+17,18,700,ink,C);y+=34;
    text(m.code,M,y+15,15,700,ink,'start',C*.55);right(m.date,R,y+15,15,400,ink,C*.41);
    y+=28;
    if(m.customer||m.phone)paragraph(wrap([m.customer,m.phone].filter(Boolean).join('  ·  '),C,16,700),M,28,16,700,ink,C);
    y+=6;return;
   }
-  rect(0,0,W,7,navy);rect(0,0,175,7,accent);
-  rect(M,33,57,57,navy,14);
-  art('M14 0H4Q0 0 0 4V29Q0 33 4 33H17Q21 33 21 29V13M8 28H13','#fff',2.4,M+16,46);
-  art('M0 6H12M6 0V12', '#ffcf73',2.6,M+32,40);
-  text(m.english,R,51,12,700,muted,'end',241,1.6);
-  right(m.heading,R,84,23,700,navy,256);
-  const sx=M+72,sw=C-72-260;
-  y=32;
-  const titleSize=measure(m.store,29,700)>sw?23:29;
-  for(const s of wrap(m.store,sw,titleSize,700)){text(s,sx,y+titleSize,titleSize,700,navy,'start',sw);y+=titleSize+13}
-  if(m.contact){
-   art('M4 1H7L9 6L6 8Q8 13 13 15L15 12L20 14V17Q20 20 16 20Q3 17 1 5Q1 1 4 1Z',muted,1.8,sx,y+3,.76);
-   paragraph(wrap(m.contact,sw-24,16),sx+23,25,16,400,muted,sw-24);
+  rect(0,0,W,7,navy);rect(W/2-85,0,170,7,accent);
+  y=23;
+  const titleSize=measure(m.store,31,700)>C*.96?25:31;
+  storeTitle(titleSize);
+  // Shop name always precedes the full-colour emblem on the same centre line.
+  const logoTop=y;
+  ops.push(...slipMark(W/2,logoTop,76,false));
+  const contactWidth=250;
+  const phones=m.contact?wrap(m.contact,contactWidth,16):[];
+  const streets=m.address?wrap(m.address,contactWidth,15):[];
+  const fullAddress=streets.length>2;
+  const hasContact=phones.length+streets.length>0;
+  if(hasContact){
+   const cy=logoTop+38;
+   text(m.english,R,cy-10,12,700,muted,'end',258,1.6);
+   right(m.heading,R,cy+23,23,700,navy,267);
+   const n=phones.length+(fullAddress?0:streets.length);
+   y=cy-Math.min(38,n*13);
+   if(phones.length){
+    art('M4 1H7L9 6L6 8Q8 13 13 15L15 12L20 14V17Q20 20 16 20Q3 17 1 5Q1 1 4 1Z',muted,1.8,M,y+3,.76);
+    paragraph(phones,M+24,27,16,400,ink,contactWidth);
+   }
+   if(streets.length&&!fullAddress){
+    art('M10 21Q2 13 2 8A8 8 0 1 1 18 8Q18 13 10 21ZM13 8A3 3 0 1 1 7 8A3 3 0 1 1 13 8',muted,1.8,M,y+3,.76);
+    paragraph(streets,M+24,26,15,400,muted,contactWidth);
+   }
+   y=Math.max(y,logoTop+76);
+  }else{
+   y=logoTop+76;
+   text(m.english,M,y-29,12,700,muted,'start',253,1.6);
+   right(m.heading,R,y-29,23,700,navy,267);
   }
-  y=Math.max(y,94);
-  if(m.address){
-   art('M10 21Q2 13 2 8A8 8 0 1 1 18 8Q18 13 10 21ZM13 8A3 3 0 1 1 7 8A3 3 0 1 1 13 8',muted,1.8,sx,y+3,.76);
-   paragraph(wrap(m.address,C-97,15),sx+23,25,15,400,muted,C-97);
+  tradeLine(y+31);y+=39;
+  if(fullAddress){
+   y+=7;
+   for(const s of wrap(m.address,C,15)){mid(s,W/2,y+15,15,400,muted,C);y+=26}
   }
-  y+=16;line(M,y,R,y);y+=21;
+  y+=20;line(M,y,R,y);headerEnd=y;y+=21;
   const base=y;
   text(m.customerLabel,M,base+14,15,400,muted);
   text('ဘောင်ချာအမှတ်',R-274,base+18,15,400,muted);
@@ -1064,7 +1130,8 @@ function receiptPages(m,roll=false,ctx=document.createElement('canvas').getConte
   if(m.received!=null)amounts.push([m.total==null?'စရံငွေ':'ပေးပြီးငွေ',money(m.received)]);
   if(!unknown)amounts.push([m.balance<0?'ပိုပေးငွေ':'ကျန်ငွေ',money(Math.abs(m.balance))]);
   need((roll?77:29)+Math.max(88,amounts.length*39));
-  const x=roll?M:R-342,end=roll?R:R-16;
+  const x=roll?M:R-274,end=roll?R:R-16;
+  const before=y;
   y+=18;
   if(!roll){
    rect(M,y+2,Math.min(244,Math.max(147,68+measure(m.status,16,700))),47,tint,23);
@@ -1082,13 +1149,17 @@ function receiptPages(m,roll=false,ctx=document.createElement('canvas').getConte
    if(i===2){line(x,y+1,end,y+1,rule);y+=9}
    const color=i===2?tone:emphasis?ink:muted;
    text(k,x,y+22,roll?15:16,emphasis?700:400,color,'start',roll?102:123);
-   right(v,end,y+22,emphasis?(roll?20:23):18,emphasis?700:400,color,roll?217:194);
+   const valueWidth=roll?217:end-x-Math.min(123,measure(k,16,emphasis?700:400))-12;
+   right(v,end,y+22,emphasis?(roll?20:23):18,emphasis?700:400,color,valueWidth);
    y+=roll?33:35;
   });
   if(roll){
    mid([m.status,m.method].filter(Boolean).join(' · '),W/2,y+23,16,700,ink,C);y+=38;
   }else y=Math.max(y,origin+(m.method?98:63));
   y+=8;
+  // Keep the mark below the items, underneath the ink, clear of the prices.
+  const h=Math.min(roll?92:116,y-before-14);
+  stamp=slipMark(W/2,before+(y-before-h)/2-(roll?11:0),h,roll,true);
  }
  function endNotes(){
   const pad=roll?0:18,iconSpace=roll?0:36;

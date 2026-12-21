@@ -1,5 +1,5 @@
-const CACHE='life-os-simple-v2.0.1-receipts-1';
-const files=['./','./index.html','./app.js?v=2.0.1'];
+const CACHE='life-os-simple-v2.0.2-logo-1';
+const files=['./','./index.html','./app.js?v=2.0.2'];
 self.addEventListener('install',e=>e.waitUntil((async()=>{
  const cache=await caches.open(CACHE);
  await cache.addAll(files.map(file=>new Request(file,{cache:'reload'})));

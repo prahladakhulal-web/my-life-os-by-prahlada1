@@ -1,5 +1,18 @@
-const CACHE='life-os-simple-v1.8-shell';
-self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.addAll(['./','./index.html','./app.js?v=1.8','./manifest.webmanifest','./icon-192.png','./icon-512.png'])).then(()=>self.skipWaiting())));
-self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith('life-os-simple-v1')&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));
-// Online-first; never intercept Firebase requests or cache private records.
-self.addEventListener('fetch',e=>{const u=new URL(e.request.url);if(e.request.method!=='GET'||u.origin!==self.location.origin||!u.href.startsWith(self.registration.scope))return;e.respondWith(fetch(e.request).catch(()=>caches.open(CACHE).then(c=>c.match(e.request)).then(r=>r||Response.error())));});
+const CACHE='life-os-simple-v2.0-shop-1';
+const files=['./','./index.html','./app.js?v=2.0'];
+self.addEventListener('install',e=>e.waitUntil((async()=>{
+ const cache=await caches.open(CACHE);
+ await cache.addAll(files.map(file=>new Request(file,{cache:'reload'})));
+ await Promise.allSettled(['./manifest.webmanifest','./icon-192.png','./icon-512.png'].map(f=>cache.add(f)));
+ await self.skipWaiting();
+})()));
+self.addEventListener('activate',e=>e.waitUntil((async()=>{
+ const keys=await caches.keys();
+ await Promise.all(keys.filter(k=>k.startsWith('life-os-simple-v')&&k!==CACHE).map(k=>caches.delete(k)));
+ await self.clients.claim();
+})()));
+self.addEventListener('fetch',e=>{
+ const url=new URL(e.request.url);
+ if(e.request.method!=='GET'||url.origin!==self.location.origin||!url.href.startsWith(self.registration.scope))return;
+ e.respondWith(fetch(e.request).catch(async()=>{const c=await caches.open(CACHE);return (await c.match(e.request))||(e.request.mode==='navigate'&&await c.match('./index.html'))||Response.error()}));
+});

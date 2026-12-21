@@ -5,8 +5,10 @@ import { getFirestore,collection,doc,onSnapshot,runTransaction,serverTimestamp }
 const firebaseConfig={apiKey:"AIzaSyDhGuz0ka9cX__e4xS-guwIkx24LMblYvE",authDomain:"my-life-os-byprahlada.firebaseapp.com",projectId:"my-life-os-byprahlada",storageBucket:"my-life-os-byprahlada.firebasestorage.app",messagingSenderId:"207407257070",appId:"1:207407257070:web:3705b3e30f88e245be6aff",measurementId:"G-15PX8PVKPS"};
 const owner='vX4UlLCR5EQ7W8t1ki97dNZWLLr2';
 const app=initializeApp(firebaseConfig), auth=getAuth(app), db=getFirestore(app), records=collection(db,'users',owner,'v1records');
-const $=id=>document.getElementById(id), repair=$('repairForm'), sale=$('saleForm');
 
+const VERSION="V2.0",PRO=true,DEMO=false;
+
+// constants
 const brandList=['Mi','Redmi','Xiaomi','OPPO','vivo','Samsung','iPhone','Apple','realme','Huawei','HONOR','Infinix','TECNO','itel','POCO','OnePlus','Nokia','Motorola','Google Pixel','ASUS','Sony','Lenovo','Nothing','ZTE'];
 const REPAIR_STATUSES=[
  {value:'received',label:'လက်ခံထား (Received)'},
@@ -21,6 +23,884 @@ const REPAIR_STATUSES=[
 const FINAL_REPAIR_STATUSES=new Set(['returned_unrepaired','delivered']);
 const repairStatusValue=r=>REPAIR_STATUSES.some(x=>x.value===r?.repairStatus)?r.repairStatus:'received';
 const repairStatusLabel=value=>REPAIR_STATUSES.find(x=>x.value===value)?.label||REPAIR_STATUSES[0].label;
+const MYANMAR_DIGITS='၀၁၂၃၄၅၆၇၈၉';
+function asciiDigits(value){return String(value??'').replace(/[၀-၉]/g,ch=>String(MYANMAR_DIGITS.indexOf(ch)));}
+function normalizeSearch(value){return asciiDigits(value).normalize('NFC').toLowerCase().replace(/[\u200B-\u200D\uFEFF]/g,'').replace(/\s+/g,' ').trim();}
+function digitsOnly(value){return asciiDigits(value).replace(/\D/g,'');}
+
+// domain
+// Calendar days are always shop days, even for an owner checking from abroad.
+const dayAt=ms=>new Date(ms+23400000).toISOString().slice(0,10);
+const today=()=>dayAt(Date.now());
+const fmt=n=>Number(n||0).toLocaleString('en-US');
+const money=n=>n==null?'—':fmt(n)+' Ks';
+const validDate=d=>/^\d{4}-\d\d-\d\d$/.test(d)&&Number.isFinite(Date.parse(d))&&new Date(d).toISOString().slice(0,10)===d;
+function checkDate(d,min=''){
+ if(!validDate(d)||d>today()||(min&&d<min))throw Error('ရက်စွဲ စစ်ပါ။ '+(min?min+' မှ ':'')+today()+' အထိသာ ရွေးပါ။');
+ return d;
+}
+function timeMs(t){return t?.toMillis?.()??(typeof t?.seconds==='number'?t.seconds*1000+Math.floor((t.nanoseconds||0)/1e6):Date.parse(t)||0)}
+const timeLabel=t=>timeMs(t)?new Date(timeMs(t)+23400000).toISOString().slice(11,16):'';
+const recent=(a,b)=>String(b.date||'').localeCompare(String(a.date||''))||timeMs(b.createdAt)-timeMs(a.createdAt)||String(b.id).localeCompare(String(a.id));
+const isTicket=r=>r.kind==='repair'||r.kind==='sale';
+const live=r=>!!r&&!r.deletedAt&&!r.voided;
+const closed=r=>r.kind==='repair'&&FINAL_REPAIR_STATUSES.has(repairStatusValue(r));
+const inShop=r=>live(r)&&r.kind==='repair'&&!closed(r);
+const low=r=>r.stock<=r.minimum;
+function amount(raw,title='ငွေပမာဏ',optional=false,min=0,max=99999999999){
+ let s=asciiDigits(raw).trim();
+ if(optional&&!s)return null;
+ if(/^\d{1,3}(,\d{3})+$/.test(s))s=s.replace(/,/g,'');
+ if(!/^\d+$/.test(s)||!Number.isSafeInteger(+s)||+s<min||+s>max)throw Error(title+' ကို '+fmt(min)+' မှ '+fmt(max)+' အတွင်း ကိန်းပြည့်ဖြင့် ဖြည့်ပါ။');
+ return +s;
+}
+function sum(rows,fn=x=>x){
+ return rows.reduce((a,r)=>{const n=a+fn(r);if(!Number.isSafeInteger(n))throw Error('ပမာဏ အလွန်များနေပါသည်။');return n},0);
+}
+function cleanPhone(input){
+ const s=asciiDigits(input).normalize('NFC').replace(/[\u200B-\u200D\uFEFF]/g,'').trim().replace(/\s+/g,' ');
+ return /^0\s*9$/.test(s)?'':s;
+}
+function canonicalPhone(input){
+ const raw=cleanPhone(input).replace(/[\s().\-\u2010-\u2015]/g,'');
+ if(!/^\+?\d+$/.test(raw))return '';
+ let n=raw;
+ if(/^(?:\+|00)?950?9\d{7,9}$/.test(n))n=n.replace(/^(?:\+|00)?950?9/,'09');
+ else if(/^9\d{7,9}$/.test(n))n='0'+n;
+ if(/^09\d{7,9}$/.test(n))return n;
+ if(/^0[1-8]\d{6,9}$/.test(n))return n;
+ if(/^\+(?!95)[1-9]\d{6,14}$/.test(n))return n;
+ return '';
+}
+function customerKey(r){
+ // Only the exact pair can link tickets. Incomplete tickets each keep their own key.
+ const phone=canonicalPhone(r.phone),name=normalizeSearch(r.name);
+ return name&&phone?JSON.stringify([name,phone]):'single:'+r.id;
+}
+const linked=c=>!c.key.startsWith('single:');
+function phoneForms(value){
+ const local=canonicalPhone(value);
+ return [digitsOnly(value),local,local.startsWith('09')?'95'+local.slice(1):''].filter(Boolean);
+}
+function searchIn(q,fields,phones=[]){
+ const query=normalizeSearch(q);if(!query)return true;
+ const numbers=phones.flatMap(phoneForms);
+ const text=normalizeSearch([...fields,...numbers].filter(Boolean).join(' '));
+ if(/^[+\d\s().-]+$/.test(query)&&digitsOnly(query).length>=3){
+  if(phoneForms(query).some(x=>numbers.some(n=>n.includes(x))))return true;
+ }
+ const compact=s=>s.replace(/[\s.-]/g,'');
+ if(compact(query).length>1&&compact(text).includes(compact(query)))return true;
+ return query.split(' ').every(t=>text.includes(t)||(/^[+\d().-]+$/.test(t)&&digitsOnly(t).length>=3&&numbers.some(n=>n.includes(digitsOnly(t)))));
+}
+function saleItemsOf(r){
+ const rows=r?.items?.length?r.items:r?.item?[r]:[];
+ return rows.map(x=>({item:String(x.item??x.name??'').trim(),qty:Number(x.qty??1),price:Number(x.price??0),cost:x.cost??null,stockId:x.stockId||''}));
+}
+function saleTotalOf(r){
+ if(r.total!=null&&Number.isSafeInteger(+r.total))return +r.total;
+ return sum(saleItemsOf(r),x=>x.qty*x.price);
+}
+function charge(r){return r.kind==='sale'?saleTotalOf(r):r.fee??null}
+function costs(r){
+ const items=r.kind==='sale'?saleItemsOf(r):(r.parts||[]);
+ if(items.some(x=>x.cost==null)||(!items.length&&(r.kind==='sale'||r.cost==null)))return null;
+ return sum([sum(items,x=>x.cost*x.qty),r.kind==='repair'?r.cost||0:0]);
+}
+const tracked=r=>Array.isArray(r.paymentLog);
+const paid=r=>tracked(r)?sum(r.paymentLog,p=>p.amount):null;
+const due=r=>tracked(r)&&charge(r)!=null?charge(r)-paid(r):null;
+const debt=r=>live(r)&&due(r)>0;
+const refCode=r=>(r.kind==='repair'?'R-':'S-')+String(r.id||'').slice(0,9).toUpperCase();
+const methodNames={cash:'ငွေသား',kpay:'KBZPay',wave:'WavePay',bank:'Bank',other:'အခြား'};
+const methodLabel=m=>methodNames[m]||'အခြား';
+function matches(r,q){
+ return searchIn(q,[r.id,refCode(r),r.kind,r.kind==='repair'?'ဖုန်းလက်ခံ':'အရောင်း',r.date,r.name,r.phone,r.model,r.issue,r.item,r.note,r.repairStatusNote,r.serial,r.sku,r.title,r.category,r.warranty,
+  r.kind==='repair'?repairStatusLabel(repairStatusValue(r)):'',...(r.items||[]).map(x=>x.item||x.name),...(r.parts||[]).map(x=>x.item)],[r.phone]);
+}
+function collectCustomers(tickets){
+ const map=new Map();
+ for(const r of tickets.filter(r=>live(r)&&isTicket(r)).sort(recent)){
+  const key=customerKey(r);
+  if(!map.has(key))map.set(key,{key,name:r.name||'',phone:cleanPhone(r.phone),records:[],lastDate:r.date});
+  map.get(key).records.push(r);
+ }
+ return [...map.values()].map(c=>{
+  const sales=c.records.filter(r=>r.kind==='sale');
+  return {...c,repairs:c.records.length-sales.length,sales:sales.length,total:sum(sales,saleTotalOf),
+   paid:sum(c.records,r=>paid(r)||0),due:sum(c.records,r=>due(r)||0),unknown:c.records.filter(r=>due(r)==null).length};
+ });
+}
+function payment(r,raw){
+ const value=amount(raw.amount,'ငွေပမာဏ',false,1,Number.MAX_SAFE_INTEGER);
+ const p={amount:raw.refund?-value:value,date:checkDate(raw.date,r.date),method:raw.method,reason:(raw.reason||'').trim()};
+ if(!Object.hasOwn(methodNames,p.method))throw Error('ငွေပေးချေပုံကို ရွေးပါ။');
+ if(raw.refund&&!p.reason)throw Error('ပြန်အမ်းရသည့်အကြောင်းရင်း ရေးပါ။');
+ const paymentLog=[...(r.paymentLog||[]),p];
+ validateTicket({...r,paymentLog});
+ return paymentLog;
+}
+function validateTicket(r){
+ checkDate(r.date);
+ const bill=charge(r);
+ if(bill!=null&&(!Number.isSafeInteger(bill)||bill<0))throw Error('ကျသင့်ငွေကို စစ်ပါ။');
+ if(closed(r)&&bill==null)throw Error('ပြန်မအပ်မီ ပြင်ခ သတ်မှတ်ပါ။ အခမဲ့ဆိုလျှင် 0 ထည့်ပါ။');
+ if(r.closedDate&&r.closedDate<r.date)throw Error('လက်ခံရက်သည် ပြန်အပ်ရက်ထက် နောက်ကျနေသည်။');
+ if(!tracked(r))return;
+ let balance=0;
+ for(const p of [...r.paymentLog].sort((a,b)=>a.date.localeCompare(b.date))){
+  checkDate(p.date,r.date);
+  balance+=p.amount;
+  if(!Number.isSafeInteger(balance)||balance<0)throw Error('လက်ခံထားသည့်ငွေထက် ပိုအမ်း၍ မရပါ။ ရက်စွဲကိုပါ စစ်ပါ။');
+ }
+ if(bill!=null&&paid(r)>bill)throw Error('လက်ခံငွေက ကျသင့်ငွေထက် များနေသည်။ ပိုငွေရှိလျှင် အရင် ပြန်အမ်းပါ။');
+}
+function usage(r){
+ const result=new Map();
+ if(!live(r)||!isTicket(r))return result;
+ for(const x of (r.kind==='sale'?r.items:r.parts)||[]){
+  if(x.stockId)result.set(x.stockId,(result.get(x.stockId)||0)+x.qty);
+ }
+ return result;
+}
+function stockChanges(before,after){
+ const left=usage(before),right=usage(after),delta=new Map();
+ for(const id of new Set([...left.keys(),...right.keys()])){
+  const change=(left.get(id)||0)-(right.get(id)||0);
+  if(change)delta.set(id,change);
+ }
+ return delta;
+}
+function projectedQuantity(product,delta){
+ const n=product.stock+delta;
+ if(!Number.isSafeInteger(n)||n<0||n>999999999||!Number.isSafeInteger(n*product.cost))throw Error(product.name+' လက်ကျန် '+fmt(product.stock)+' ခု။ အရေအတွက် ပြန်စစ်ပါ။');
+ return n;
+}
+function report(all,from,to){
+ const inside=d=>!!d&&(!from||d>=from)&&(!to||d<=to);
+ const entries=all.filter(live);
+ const tickets=entries.filter(isTicket);
+ const sales=tickets.filter(r=>r.kind==='sale'&&inside(r.date));
+ const repairs=tickets.filter(r=>closed(r)&&inside(r.closedDate||r.date));
+ const expenses=entries.filter(r=>r.kind==='expense'&&inside(r.date));
+ const payments=tickets.flatMap(r=>(r.paymentLog||[]).filter(p=>inside(p.date)).map(p=>({...p,ref:r})));
+ const byMethod=new Map(),best=new Map();
+ for(const p of payments)byMethod.set(p.method,(byMethod.get(p.method)||0)+p.amount);
+ for(const r of sales)for(const x of saleItemsOf(r)){
+  const key=x.stockId||'manual:'+normalizeSearch(x.item);
+  const a=best.get(key)||{name:x.item,qty:0,revenue:0};a.qty+=x.qty;a.revenue+=x.qty*x.price;best.set(key,a);
+ }
+ const billed=sales.concat(repairs),income=sum(sales,saleTotalOf),fees=sum(repairs,r=>charge(r)||0);
+ const overhead=sum(expenses,r=>r.amount),direct=sum(billed,r=>costs(r)??0);
+ const missing=billed.filter(r=>charge(r)==null||costs(r)==null).length;
+ return {sales,repairs,expenses,payments,byMethod,best:[...best.values()].sort((a,b)=>b.qty-a.qty),income,fees,overhead,direct,missing,
+  unknown:tickets.filter(r=>inside(r.date)&&!tracked(r)).length,unpriced:repairs.filter(r=>r.fee==null).length,
+  net:missing?null:income+fees-direct-overhead,received:sum(payments.filter(x=>x.amount>0),p=>p.amount),
+  refunds:-sum(payments.filter(x=>x.amount<0),p=>p.amount),collected:sum(payments,p=>p.amount)};
+}
+
+// store
+// A ticket, its inventory adjustments and the history event are one commit.
+let list=[],byId=new Map(),tickets=[],products=[],people=[],shop={},activities=[];
+let synced=false,busy=false,session=0,unsub=null,formDirty=false,isOwner=false,incompatible=false;
+function indexData(rows){
+ list=rows;
+ byId=new Map(rows.map(r=>[r.id,r]));
+ tickets=rows.filter(isTicket).sort(recent);
+ people=collectCustomers(tickets);
+ products=rows.filter(r=>r.kind==='product').sort((a,b)=>a.name.localeCompare(b.name));
+ shop=byId.get('shop-profile')||{};
+ activities=rows.filter(r=>r.kind==='activity');
+ incompatible=!PRO&&rows.some(r=>r.release===2||r.kind==='product'||r.kind==='expense');
+}
+const actionLabels={
+ received:'ဖုန်းလက်ခံ',sold:'အရောင်း',edited:'ပြင်ဆင်',cancelled:'ပယ်ဖျက်',undo_cancelled:'ပယ်ဖျက်မှု ပြန်ယူ',
+ moved_to_trash:'ဖျက်ပုံးထဲ ရွှေ့',restored:'ဖျက်ပုံးမှ ပြန်ယူ',permanently_deleted:'အပြီးတိုင်ဖျက်',
+ status_changed:'ပြင်ဆင်မှုအခြေအနေ ပြောင်း',payment_received:'ငွေလက်ခံ',refund:'ငွေပြန်အမ်း',verified:'ငွေစာရင်း အတည်ပြု',
+ stock_added:'ပစ္စည်းအသစ်',stock_changed:'ပစ္စည်းစာရင်းပြင်',expense_added:'အသုံးစရိတ်',shop_changed:'ဆိုင်အချက်အလက်ပြင်'
+};
+const creation=r=>({repair:'received',sale:'sold',expense:'expense_added',product:'stock_added',shop:'shop_changed'})[r.kind];
+function snapshotOf(r){
+ if(!r)return null;
+ const fields=['kind','date','name','phone','item','items','price','qty','total','totalQty','model','issue','serial','note','warranty',
+  'repairStatus','repairStatusNote','closedDate','parts','cost','fee','sku','stock','minimum','amount','category','title','address','footer','showInCatalog'];
+ const s={};
+ for(const k of fields)if(r[k]!==undefined)s[k]=r[k];
+ if(isTicket(r)&&tracked(r))s.paid=paid(r);
+ return s;
+}
+function makeActivity(action,id,r,extra={}){
+ return {kind:'activity',action,targetKind:r.kind,targetId:id,date:r.date||today(),eventDate:today(),eventAt:serverTimestamp(),
+  actorUid:owner,snapshot:snapshotOf(r),summary:actionLabels[action],...extra};
+}
+function historyEntries(){
+ const events=[...activities],created=new Set(),cancelled=new Set();
+ for(const x of events){
+  if(x.action==='sold'||x.action==='received')created.add(x.targetId);
+  if(x.action==='cancelled')cancelled.add(x.targetId);
+ }
+ for(const r of tickets){
+  const legacy={targetId:r.id,targetKind:r.kind,date:r.date,legacy:true,snapshot:snapshotOf(r)};
+  if(!created.has(r.id))events.push({...legacy,action:creation(r),eventDate:r.date,eventAt:r.createdAt});
+  if(r.voided&&!cancelled.has(r.id))events.push({...legacy,action:'cancelled',eventDate:'',eventAt:null});
+ }
+ return events.sort((a,b)=>String(b.eventDate||b.date||'').localeCompare(String(a.eventDate||a.date||''))||timeMs(b.eventAt)-timeMs(a.eventAt));
+}
+function historyMatch(e,q){
+ if(!q)return true;
+ const fields=[e.action,actionLabels[e.action],e.targetId,e.targetKind,e.summary,e.date,e.eventDate];
+ if(e.redacted)return searchIn(q,fields);
+ const snapshots=[e.snapshot,e.before,e.after,byId.get(e.targetId)].filter(Boolean);
+ return searchIn(q,[...fields,e.statusNote,e.reason,e.beforeStatus,e.afterStatus,JSON.stringify(e.stockMoves||[]),...snapshots.map(s=>JSON.stringify(s))],snapshots.map(s=>s.phone));
+}
+function ready(){
+ if(!isOwner||auth.currentUser?.uid!==owner||!synced||incompatible)throw Error('Cloud synced ဖြစ်မှ သိမ်းနိုင်ပါမည်။');
+}
+const conflict='အခြားနေရာမှ စာရင်းပြောင်းထားသည်။ နောက်သို့ပြန်ပြီး ပြန်ဖွင့်ပါ။';
+async function commit(old,patch,action,extra={},customId=''){
+ ready();
+ const currentSession=session;
+ const id=old?.id||customId,ref=id?doc(records,id):doc(records);
+ const audit=doc(records),legacy=doc(records),legacyCancel=doc(records);
+ const noCancel=old?.voided&&!activities.some(e=>e.targetId===old.id&&e.action==='cancelled');
+ const deleting=action==='permanently_deleted';
+ const related=deleting?activities.filter(a=>a.targetId===ref.id).map(a=>doc(records,a.id)):[];
+ if(related.length>450)throw Error('မှတ်တမ်းများလွန်း၍ အပြီးဖျက်ခြင်း မပြုလုပ်နိုင်ပါ။ ဖျက်ပုံးတွင် ဆက်ထားပါ။');
+ await runTransaction(db,async tx=>{
+  if(currentSession!==session||auth.currentUser?.uid!==owner)throw Error('အကောင့် ပြောင်းသွားပါသည်။');
+  const snap=await tx.get(ref),before=snap.exists()?snap.data():null;
+  if(!old&&before)throw Error('ဒီကုဒ်ကို သုံးထားပြီးပါပြီ။ ပြန်စစ်ပါ။');
+  if(old&&(!before||old.kind!==before.kind||old.revision!==before.revision||!!old.voided!==!!before.voided||!!old.deletedAt!==!!before.deletedAt))throw Error(conflict);
+  if(before?.deletedAt&&!['restored','permanently_deleted'].includes(action))throw Error(conflict);
+  if(before?.voided&&!['undo_cancelled','moved_to_trash','restored','permanently_deleted'].includes(action))throw Error(conflict);
+  if((deleting||action==='restored')&&!before?.deletedAt)throw Error(conflict);
+  if(action==='undo_cancelled'&&!before?.voided)throw Error(conflict);
+  const changes={...patch,revision:(before?.revision||0)+1,historyInitialized:true,updatedAt:serverTimestamp(),release:PRO?2:1};
+  if(!before)Object.assign(changes,{createdAt:serverTimestamp(),voided:false});
+  const after=deleting?null:{...before,...changes};
+  if(after&&isTicket(after)&&['edited','sold','received','payment_received','refund','verified','status_changed'].includes(action))validateTicket(after);
+  const delta=stockChanges(before,after);
+  const inventory=await Promise.all([...delta].map(async([stockId,change])=>{
+   const target=doc(records,stockId),docSnap=await tx.get(target);
+   const p=docSnap.exists()?docSnap.data():null;
+   if(p?.kind!=='product')throw Error('Stock ပစ္စည်း မတွေ့ပါ။ ပြန်ရွေးပါ။');
+   const qty=projectedQuantity(p,change);
+   return {target,revision:(p.revision||0)+1,move:{id:stockId,sku:p.sku,name:p.name,change,from:p.stock,to:qty}};
+  }));
+  const toRedact=await Promise.all(related.map(a=>tx.get(a)));
+  if(currentSession!==session||auth.currentUser?.uid!==owner)throw Error('အကောင့် ပြောင်းသွားပါသည်။');
+  for(const a of inventory)tx.update(a.target,{stock:a.move.to,updatedAt:serverTimestamp(),revision:a.revision});
+  if(deleting){
+   for(const [i,s] of toRedact.entries()){
+    if(!s.exists())continue;
+    const e=s.data();if(e.targetId!==ref.id||e.kind!=='activity')throw Error(conflict);
+    // Keep only audit metadata. Drop notes, customer details and payment snapshots.
+    tx.set(related[i],{kind:'activity',targetId:ref.id,targetKind:before.kind,action:e.action,date:e.date||'',eventDate:e.eventDate||'',
+     eventAt:e.eventAt||null,actorUid:e.actorUid||'',snapshot:null,redacted:true,summary:'မူရင်းအချက်အလက် အပြီးဖျက်ပြီး'});
+   }
+   tx.delete(ref);
+   tx.set(audit,makeActivity(action,ref.id,before,{snapshot:null,redacted:true}));return;
+  }
+  if(before&&isTicket(before)&&!before.historyInitialized){
+   tx.set(legacy,makeActivity(creation(before),ref.id,before,{eventAt:before.createdAt||null,eventDate:before.date||'',legacyBackfill:true}));
+  }
+  if(noCancel)tx.set(legacyCancel,makeActivity('cancelled',ref.id,before,{eventAt:null,eventDate:'',legacyBackfill:true}));
+  if(before)tx.update(ref,changes);else tx.set(ref,changes);
+  const detail={...extra};
+  if(inventory.length)detail.stockMoves=inventory.map(i=>i.move);
+  if(before&&['edited','status_changed','stock_changed','shop_changed','verified'].includes(action))detail.before=snapshotOf(before);
+  if(before&&action==='edited')detail.after=snapshotOf(after);
+  tx.set(audit,makeActivity(action,ref.id,after,detail));
+ });
+ return ref.id;
+}
+function stockPatch(p,data){
+ const name=data.name.trim();
+ if(!name)throw Error('ပစ္စည်းအမည် ဖြည့်ပါ။');
+ const sku=p?.sku||asciiDigits(data.sku).trim().toUpperCase();
+ if(!/^[A-Z0-9][A-Z0-9._-]{0,31}$/.test(sku))throw Error('ပစ္စည်းကုဒ်ကို A–Z၊ 0–9၊ . _ - ဖြင့် ရေးပါ။');
+ const qty=amount(data.qty,'အရေအတွက်',false,0,999999999);
+ const stock=p&&data.mode==='add'?projectedQuantity(p,qty):qty;
+ if(p&&data.mode==='count'&&stock!==p.stock&&!data.reason.trim())throw Error('လက်ကျန်ပြောင်းရသည့်အကြောင်း ရေးပါ။');
+ const unitCost=amount(data.cost,'အရင်းဈေး');
+ if(!Number.isSafeInteger(unitCost*stock))throw Error('လက်ကျန်တန်ဖိုး အလွန်များနေပါသည်။');
+ return {kind:'product',name,sku,stock,showInCatalog:data.catalogue==='yes',minimum:amount(data.minimum||0,'အနည်းဆုံးလက်ကျန်',false,0,999999999),
+  cost:unitCost,price:amount(data.price,'အရောင်းဈေး')};
+}
+function nextStatus(r,status,note){
+ if(!REPAIR_STATUSES.some(a=>a.value===status))throw Error('အခြေအနေ ရွေးပါ။');
+ if(['waiting_parts','cannot_repair','returned_unrepaired'].includes(status)&&!note)throw Error('စောင့်နေသည့်ပစ္စည်း သို့မဟုတ် အကြောင်းရင်း ရေးပါ။');
+ if(repairStatusValue(r)===status&&(r.repairStatusNote||'')===note)throw Error('အခြေအနေ မပြောင်းသေးပါ။');
+ const patch={repairStatus:status,repairStatusNote:note,statusUpdatedAt:serverTimestamp(),statusUpdatedBy:owner,
+  closedDate:FINAL_REPAIR_STATUSES.has(status)?(closed(r)?r.closedDate||r.date:today()):null};
+ validateTicket({...r,...patch});
+ return patch;
+}
+
+// ui
+const $=id=>document.getElementById(id),repair=$('repairForm'),sale=$('saleForm'),body=$('body');
+function el(tag,cls='',...kids){const e=document.createElement(tag);e.className=cls;e.append(...kids.filter(x=>x!=null&&x!==false));return e}
+const div=(cls,...kids)=>el('div',cls,...kids);
+const info=t=>div('meta',t);
+const card=(...children)=>el('article','card',...children);
+const line=(k,v,cls='')=>div('pair',el('span','',k),el('strong',cls,v));
+const buttons=(...children)=>div('buttons',...children);
+const head=(title,tag='',cls='')=>div('title-line',el('strong','',title),tag?el('span','pill '+cls,tag):null);
+function icon(name){
+ const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg'),use=document.createElementNS(ns,'use');
+ svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');use.setAttribute('href','#i-'+name);svg.append(use);return svg;
+}
+function btn(label,fn,cls='',write=false){
+ const b=el('button',cls,label);b.type='button';b.onclick=fn;
+ if(write){b.dataset.write='';b.disabled=!synced||busy||incompatible}
+ return b;
+}
+const editBtn=(s,f,c='')=>btn(s,f,c,true);
+function fold(label,...kids){return el('details','',el('summary','',label),...kids)}
+function input(name,value='',type='text',max=150){
+ const e=el('input');e.name=name;e.type=type==='amount'?'text':type;e.value=value??'';e.maxLength=max;e.autocomplete='off';
+ if(type==='amount')e.inputMode='numeric';
+ if(type==='date')e.max=today();return e;
+}
+function choose(name,choices,value){
+ const s=el('select');s.name=name;
+ for(const [key,title] of Object.entries(choices))s.add(new Option(title,key));
+ if(value!=null)s.value=value;
+ return s;
+}
+const label=(name,ctrl)=>el('label','',name,ctrl);
+const field=(title,name,value,type,max)=>label(title,input(name,value,type,max));
+function status(s,c=''){$('status').textContent=s;$('status').className=c}
+let toastTimer;
+function notify(t='',bad=false){
+ clearTimeout(toastTimer);const host=$('notice');host.hidden=!t;host.textContent=t;host.className=bad?'bad':'';
+ if(t){host.scrollIntoView({block:'nearest'});if(!bad)toastTimer=setTimeout(()=>notify(),3800)}
+}
+function lockUI(){
+ for(const b of document.querySelectorAll('[data-write]'))b.disabled=busy||!synced||incompatible;
+ $('logout').disabled=busy;$('back').disabled=busy;$('pageBack').disabled=busy;
+ for(const s of ['home','page','editor'])$(s).inert=busy;
+}
+let view={name:'home'},trail=[],editing=null,activeKind='';
+const titles={received:'လက်ခံထားတဲ့ဖုန်း',sales:'အရောင်းမှတ်တမ်း',customers:'Customer များ',profile:'Customer Profile',ticket:'မှတ်တမ်း အသေးစိတ်',
+ debt:'ကျန်ငွေစာရင်း',history:'All History',recycle:'Recycle Bin',deleted:'အပြီးဖျက်မှတ်တမ်း',stock:'ပစ္စည်းလက်ကျန်',expenses:'အသုံးစရိတ်',
+ report:'ဆိုင်ရောင်းအား',receipt:'ဘောင်ချာ',settings:'ဆိုင်အချက်အလက်',payment:'ငွေစာရင်း',change:'ပြင်ဆင်မှုအခြေအနေ',product:'Stock စာရင်း',expense:'အသုံးစရိတ် မှတ်မယ်',catalog:'ဈေးနှုန်းစာရင်း',backup:'စာရင်းသိမ်းရန်'};
+function clearPrivate(){
+ indexData([]);formDirty=false;editing=null;activeKind='';trail=[];view={name:'home'};
+ for(const id of ['home','page','editor','login','logout'])$(id).hidden=true;
+ for(const id of ['menu','todayStats','homeFoot','records','body','filters','printArea','saleItems','partItems','brandOptions'])$(id).replaceChildren();
+ for(const f of [repair,sale]){f.reset();f.querySelector('.contactOptions').replaceChildren();f.querySelector('.payHint').textContent=''}
+ $('search').value='';$('formTitle').textContent='';$('saleTotal').textContent='';$('partCount').textContent='';notify();
+}
+function go(name,data={},replace=false){
+ if(busy||!isOwner)return;
+ if(!replace){view.top=window.scrollY;trail.push(view)}
+ view={name,limit:40,q:'',filter:'',from:'',to:'',...data};mount();
+}
+function back(){
+ if(busy||(formDirty&&!confirm('မသိမ်းရသေးတာတွေ ပျောက်သွားမယ်။ ထွက်မလား။')))return;
+ view=trail.pop()||{name:'home'};mount();window.scrollTo(0,view.top||0);
+}
+function mount(){
+ formDirty=false;editing=null;activeKind='';notify();hideBrands();
+ const n=view.name;
+ $('home').hidden=n!=='home';$('page').hidden=n==='home'||n==='edit';$('editor').hidden=n!=='edit';
+ $('filters').replaceChildren();body.replaceChildren();$('printArea').replaceChildren();
+ $('pageTitle').textContent=titles[n]||'';
+ window.scrollTo(0,0);
+ if(n==='edit')return prepareEditor();
+ if(['settings','payment','change','product','expense'].includes(n))return sheet();
+ setupFilters();paint();lockUI();
+}
+function refresh(){
+ if(!isOwner||busy)return;
+ if(view.name==='edit'&&editing&&byId.get(editing.id)?.revision!==editing.revision)notify(conflict,true);
+ if(!['edit','payment','change','settings','expense','product'].includes(view.name))paint();
+ lockUI();
+}
+async function write(task,finish){
+ if(busy)return;
+ const token=session;
+ try{
+  ready();busy=true;notify('သိမ်းနေသည်…');lockUI();const id=await task();
+  if(token!==session)return;
+  busy=false;formDirty=false;lockUI();finish?finish(id):back();notify('✓ သိမ်းပြီးပါပြီ။');
+ }catch(e){if(token===session){busy=false;lockUI();notify('မသိမ်းနိုင်ပါ။ '+e.message,true)}}
+}
+function limited(host,items,render,empty='မှတ်တမ်း မတွေ့ပါ။'){
+ if(!items.length){host.append(div('empty',empty));return}
+ for(const i of items.slice(0,view.limit||40))host.append(render(i));
+ if(items.length>(view.limit||40))host.append(btn('နောက်ထပ်ပြမယ်',()=>{view.limit=(view.limit||40)+40;paint()},'wide'));
+}
+function setupFilters(){
+ const n=view.name,host=$('filters');
+ const update=()=>{view.limit=40;paint()};
+ if(['sales','received','customers','stock','expenses','history','recycle','deleted','debt'].includes(n)){
+  const search=input(n+'Search',view.q,'search');search.id=n+'Search';search.placeholder='နာမည်၊ ဖုန်း၊ ပစ္စည်း၊ ID ဖြင့် ရှာပါ';search.setAttribute('aria-label','ရှာရန်');
+  search.oninput=()=>{view.q=search.value;update()};
+  host.append(div('search',icon('Search'),search,btn(icon('X'),()=>{view.q=search.value='';update();search.focus()},'bare')));
+  host.querySelector('.bare').setAttribute('aria-label','ရှင်းမယ်');
+ }
+ const options={
+  received:{...Object.fromEntries(REPAIR_STATUSES.filter(x=>!FINAL_REPAIR_STATUSES.has(x.value)).map(x=>[x.value,x.label]))},
+  customers:{linked:'အမည်နှင့် ဖုန်းနံပါတ်စုံ',single:'အချက်အလက်မစုံသော မှတ်တမ်း'},
+  debt:{debt:'ကျန်ငွေရှိ',unknown:'ငွေစာရင်း မသိရသေး',unpriced:'ပြင်ခ မသတ်မှတ်ရသေး'},
+  sales:{live:'ရောင်းပြီး',voided:'ပယ်ဖျက်ပြီး'},stock:{low:'လက်ကျန်နည်း',out:'ကုန်နေသောပစ္စည်း'},
+  history:{repair:'ဖုန်းပြင်',sale:'အရောင်း',payment:'ငွေလက်ခံ / ပြန်အမ်း',...actionLabels}
+ }[n];
+ if(options){
+  const choice=choose('filter',{'':'အားလုံး',...options},view.filter);choice.setAttribute('aria-label','အမျိုးအစား');
+  choice.onchange=()=>{view.filter=choice.value;update()};host.append(choice);
+ }
+ if(['sales','expenses','history','report'].includes(n)){
+  const a=input('from',view.from,'date'),b=input('to',view.to,'date');
+  const changed=()=>{view.from=a.value;view.to=b.value;update()};a.onchange=b.onchange=changed;
+  const set=(from,to=today())=>{a.value=from;b.value=to;changed()};
+  host.append(div('dates',label('စတင်ရက်',a),label('ဆုံးရက်',b)),div('wrap',
+   btn('ဒီနေ့',()=>set(today()),'chip'),btn('၇ ရက်',()=>set(dayAt(Date.now()-6*86400000)),'chip'),
+   btn('ဒီလ',()=>set(today().slice(0,8)+'01'),'chip'),btn('အားလုံး',()=>set('',''),'chip')));
+ }
+}
+function home(){
+ const q=$('search').value.trim();$('results').hidden=!q;$('start').hidden=!!q;$('clearSearch').hidden=!q;
+ const host=$('records');host.replaceChildren();
+ if(q){const found=tickets.filter(r=>!r.deletedAt&&matches(r,q));host.append(info('ရှာတွေ့သော မှတ်တမ်း '+found.length+' ခု'));limited(host,found,ticketCard);return}
+ const d=today(),repairs=tickets.filter(inShop),debts=tickets.filter(debt),sales=tickets.filter(r=>r.kind==='sale'&&live(r));
+ const stats=report(list,d,d),readyCount=repairs.filter(x=>x.repairStatus==='repaired_ready').length;
+ $('day').textContent=d;
+ const metric=(title,value,unit,cls,target)=>{const b=btn(el('small','',title),target,'metric '+cls);b.append(el('strong','',fmt(value)),el('span','',unit));return b};
+ $('todayStats').replaceChildren(metric('ရရှိငွေ',stats.collected,'Ks · အမ်းငွေနုတ်ပြီး','green',()=>go('report',{from:d,to:d})),
+  metric('ဆိုင်ရှိဖုန်း',repairs.length,'လာယူနိုင် '+readyCount,'blue',()=>go('received')),
+  metric('ကျန်ငွေ',sum(debts,due),'Ks · ရက်အားလုံး','gold',()=>go('debt',{filter:'debt'})));
+ const menu=$('menu');menu.replaceChildren();
+ function tile(id,name,sub,glyph,color='blue',data={}){
+  const b=btn(div('glyph '+color,icon(glyph)),()=>go(id,data),'tile');
+  b.id='open'+id[0].toUpperCase()+id.slice(1);b.append(div('',name,el('small','',sub)));menu.append(b);
+ }
+ tile('received','လက်ခံထားတဲ့ဖုန်း',repairs.length+' လုံး · ပြင်ပြီး '+readyCount,'Wrench');
+ tile('sales','အရောင်းမှတ်တမ်း',sales.length+' ဘောင်ချာ','ReceiptText','green');
+ tile('customers','Customer များ',people.filter(linked).length+' ဦး · နံပါတ်နှင့်အမည်စုံ','Users');
+ tile('debt','ကျန်ငွေစာရင်း',debts.length+' ဘောင်ချာ','Wallet','gold');
+ if(PRO){
+  tile('stock','Stock လက်ကျန်',products.length+' မျိုး · နည်းနေ '+products.filter(low).length,'Boxes','green');
+  tile('expenses','အသုံးစရိတ်','ဒီနေ့ '+money(stats.overhead),'Banknote','gold');
+ }
+ tile('report','ဆိုင်ရောင်းအား','နေ့စဉ် / လစဉ်','ChartColumn','green',{from:d,to:d});
+ tile('history','All History','လုပ်ဆောင်မှုအားလုံး','History');
+ if(PRO)tile('catalog','ဈေးနှုန်းစာရင်း','ကြည့်ရန် / မျှဝေရန်','Share2','gold');
+ $('homeFoot').replaceChildren(btn('ဖျက်ပုံး ('+tickets.filter(r=>r.deletedAt).length+')',()=>go('recycle'),'link'),btn('အပြီးဖျက်မှတ်တမ်း',()=>go('deleted'),'link'),btn('Backup',()=>go('backup'),'link'));
+}
+function paint(){
+ const {name:n,filter:f,q,from,to,id}=view;
+ if(n==='home')return home();
+ body.replaceChildren();
+ if(from&&to&&from>to){body.append(div('warning','စတင်ရက်နှင့် ဆုံးရက် ပြန်စစ်ပါ။'));return}
+ const inRange=d=>(!from||d>=from)&&(!to||d<=to);
+ const r=byId.get(id);
+ if(n==='ticket'||n==='receipt'){
+  if(!r||r.deletedAt){body.append(info('မှတ်တမ်း မရှိတော့ပါ။'));return}
+  if(n==='receipt'&&live(r))return showPaper(receipt(r));
+  return detailTicket(r);
+ }
+ if(n==='customers'||n==='profile')return customerView();
+ if(n==='report')return reportView();
+ if(n==='catalog')return showPaper(catalogue());
+ if(n==='backup')return backupView();
+ if(n==='stock'||n==='expenses')return commerce(inRange);
+ if(n==='history'||n==='deleted'){
+  const items=historyEntries().filter(e=>{
+   if(n==='deleted'&&e.action!=='permanently_deleted')return false;
+   if(f==='payment'){if(!['payment_received','refund','verified'].includes(e.action)&&!e.payment)return false}
+   else if(f&&e.action!==f&&e.targetKind!==f)return false;
+   return inRange(e.eventDate||e.date||'')&&historyMatch(e,q);
+  });
+  body.append(info('လုပ်ဆောင်မှု '+items.length+' ခု'));limited(body,items,eventCard);return;
+ }
+ const rows=tickets.filter(r=>{
+  if(!matches(r,q))return false;
+  if(n==='recycle')return !!r.deletedAt;
+  if(n==='received')return inShop(r)&&(!f||repairStatusValue(r)===f);
+  if(n==='sales')return !r.deletedAt&&r.kind==='sale'&&inRange(r.date)&&(!f||(f==='voided'?r.voided:!r.voided));
+  if(n==='debt')return live(r)&&(f==='unknown'?!tracked(r):f==='unpriced'?charge(r)==null:f==='debt'?debt(r):debt(r)||due(r)==null);
+  return false;
+ });
+ if(n==='recycle')rows.sort((a,b)=>timeMs(b.deletedAt)-timeMs(a.deletedAt));
+ body.append(info('မှတ်တမ်း '+rows.length+' ခု'+(n==='sales'?' · အရောင်း '+money(sum(rows.filter(live),saleTotalOf)):n==='debt'?' · ကျန်ငွေ '+money(sum(rows,r=>due(r)||0)):'')));
+ if(n==='debt')body.append(info('ငွေလက်ခံမှု မသိရသေးသော ဘောင်ချာများနှင့် ပြင်ခ မသတ်မှတ်ရသေးသော ဖုန်းများကို ကျန်ငွေထဲ မတွက်ပါ။'));
+ limited(body,rows,ticketCard);
+}
+
+// views
+const nameLine=r=>[r.name||'အမည်မပါ',cleanPhone(r.phone)].filter(Boolean).join(' · ');
+const ticketName=r=>r.kind==='repair'?r.model||'ဖုန်း':saleItemsOf(r).map(x=>x.item).join(' / ')||'အရောင်း';
+const payState=r=>!tracked(r)?'ငွေရှင်းမှု မသိရသေး':charge(r)==null?'ပြင်ခ မသတ်မှတ်ရသေး':due(r)?'ကျန် '+money(due(r)):'ငွေရှင်းပြီး';
+function descriptions(r){
+ if(!r)return '';
+ const rows=[r.date,r.name,r.phone,r.sku,r.title,r.category,r.address,r.footer,r.model,r.serial,r.issue];
+ if(r.kind==='repair')rows.push(repairStatusLabel(repairStatusValue(r)),r.repairStatusNote,r.closedDate?'ပြန်အပ်ရက် '+r.closedDate:'');
+ if(r.kind==='sale')rows.push(...saleItemsOf(r).map(x=>x.item+' · '+fmt(x.qty)+' × '+money(x.price)+' = '+money(x.qty*x.price)+(x.cost!=null?' • အရင်း '+money(x.cost)+'/ခု':'')));
+ if(r.kind==='product')rows.push('လက်ကျန် '+r.stock+' · ဈေး '+money(r.price)+' · အနည်းဆုံး '+r.minimum+(r.showInCatalog?' · မျှဝေရန် ရွေးထား':''));
+ if(r.kind==='expense')rows.push(money(r.amount));
+ if(isTicket(r))rows.push('ကျသင့်ငွေ '+money(charge(r)),r.paid!=null?'ရငွေ '+money(r.paid):'');
+ if(r.cost!=null)rows.push('အရင်း '+money(r.cost));
+ for(const p of r.parts||[])rows.push(p.item+' × '+p.qty+' · '+money(p.qty*p.cost));
+ rows.push(r.note,r.warranty);return rows.filter(Boolean).join('\n');
+}
+function ticketCard(r){
+ const repair=r.kind==='repair',tag=r.voided?'ပယ်ဖျက်ပြီး':repair?repairStatusLabel(repairStatusValue(r)):'အရောင်း';
+ const box=card(head(ticketName(r),tag,r.voided?'bad':r.repairStatus==='repaired_ready'?'green':'blue'),
+  info(r.date+' · '+refCode(r)),div('detail',nameLine(r)),repair?info(r.issue):null,
+  line(money(charge(r)),r.voided?'ပယ်ဖျက်ပြီး':payState(r),debt(r)?'gold':''));
+ if(r.deletedAt){
+  box.append(fold('အသေးစိတ်',div('detail',descriptions(snapshotOf(r)))),buttons(actionButton(r,'restored'),actionButton(r,'permanently_deleted')));return box;
+ }
+ box.append(buttons(btn('အသေးစိတ်',()=>go('ticket',{id:r.id})),
+  r.voided?actionButton(r,'undo_cancelled'):repair?editBtn('အခြေအနေ',()=>go('change',{id:r.id})):btn('ဘောင်ချာ',()=>go('receipt',{id:r.id})),
+  debt(r)?editBtn('ငွေယူမယ်',()=>go('payment',{id:r.id}),'primary'):null));
+ return box;
+}
+function actionButton(r,action,returnAfter=false){
+ const params={cancelled:{voided:true},undo_cancelled:{voided:false},moved_to_trash:{deletedAt:serverTimestamp(),deletedBy:owner,deletedReason:'Owner moved to Recycle Bin'},restored:{deletedAt:null,deletedBy:null,deletedReason:null},permanently_deleted:{}};
+ const destructive=['cancelled','moved_to_trash','permanently_deleted'].includes(action);
+ return editBtn(actionLabels[action],()=>{
+  const effect=live(r)&&isTicket(r)?'ငွေစာရင်းမှ ဖယ်ပြီး ချိတ်ထားသော Stock ကို ပြန်ပေါင်းမယ်။ အမှန်တကယ် ငွေပြန်အမ်းတာအတွက် ငွေပြန်အမ်းကို သုံးပါ။':action==='permanently_deleted'?'မူရင်းအချက်အလက်ကို ပြန်ယူမရတော့ပါ။':'လုပ်ဆောင်မှုမှတ်တမ်း ကျန်ပါမယ်။';
+  if(!confirm(actionLabels[action]+' မလား။\n'+effect))return;
+  if(action==='permanently_deleted'&&prompt('အပြီးဖျက်ရန် DELETE ရိုက်ပါ။')!=='DELETE')return;
+  write(()=>commit(r,params[action],action),returnAfter?back:refresh);
+ },destructive?'danger':'');
+}
+function detailTicket(r){
+ const repair=r.kind==='repair',id=r.id;
+ const box=card(head(ticketName(r),r.voided?'ပယ်ဖျက်ပြီး':refCode(r),'gold'),info(r.date+' · '+id),div('detail',nameLine(r)));
+ if(repair)box.append(line('အခြေအနေ',repairStatusLabel(repairStatusValue(r)),'blue'),div('detail',[r.serial,r.issue,r.repairStatusNote,r.closedDate?'ပြန်အပ်ရက် '+r.closedDate:''].filter(Boolean).join('\n')));
+ else for(const x of saleItemsOf(r))box.append(line(x.item+' · '+fmt(x.qty)+' × '+fmt(x.price),money(x.qty*x.price)));
+ if(r.note)box.append(info('ဆိုင်တွင်းမှတ်ချက် • '+r.note));
+ if(r.warranty)box.append(info('အာမခံ • '+r.warranty));
+ if(r.parts?.length)box.append(info('သုံးထားသောပစ္စည်း • '+r.parts.map(x=>x.item+' × '+x.qty).join(' / ')));
+ box.append(line('ကျသင့်ငွေ',money(charge(r))),line('လက်ခံပြီးငွေ',money(paid(r)),'green'),line('ကျန်ငွေ',money(due(r)),'gold'),info(payState(r)));
+ if(PRO)box.append(info('စုစုပေါင်းအရင်း '+money(costs(r))));
+ if(r.paymentLog?.length)box.append(fold('ငွေလက်ခံ / ပြန်အမ်း မှတ်တမ်း',...r.paymentLog.map(p=>line([p.date,methodLabel(p.method),p.reason].filter(Boolean).join(' · '),money(p.amount)))));
+ if(!r.voided){
+  box.append(buttons(repair?editBtn('အခြေအနေပြောင်း',()=>go('change',{id})):null,
+   btn('ဘောင်ချာ',()=>go('receipt',{id})),
+   (due(r)!==0||paid(r)>0)?editBtn(!tracked(r)?'ငွေစာရင်း ဖြည့်မယ်':due(r)===0?'ငွေပြန်အမ်း':'ငွေလက်ခံ / အမ်း',()=>go('payment',{id}),'primary'):null));
+  box.append(buttons(editBtn('ပြင်မယ်',()=>go('edit',{id,kind:r.kind})),btn('Customer',()=>go('profile',{key:customerKey(r)})),btn('History',()=>go('history',{q:id}))));
+ }else box.append(buttons(actionButton(r,'undo_cancelled')));
+ box.append(fold('ပယ်ဖျက် / ဖျက်ပုံး',buttons(!r.voided?actionButton(r,'cancelled',true):null,actionButton(r,'moved_to_trash',true))));
+ body.append(box);
+}
+function eventCard(e){
+ const s=e.redacted?{}:e.snapshot||e.after||e.before||{};
+ const title=actionLabels[e.action]||e.action;
+ const box=card(head(title,e.targetKind,'blue'),info([e.eventDate||e.date,timeLabel(e.eventAt),e.legacy?'မှတ်တမ်းဟောင်း':''].filter(Boolean).join(' · ')),info(e.targetId));
+ if(e.redacted){box.append(info('မူရင်းအချက်အလက် အပြီးဖျက်ပြီး'));return box}
+ box.append(div('detail',[s.name,s.model||s.item||s.title,e.reason].filter(Boolean).join(' · ')));
+ if(e.payment)box.append(line(e.payment.date+' · '+methodLabel(e.payment.method),money(e.payment.amount)),info(e.payment.reason||''));
+ if(e.action==='status_changed')box.append(info(repairStatusLabel(e.beforeStatus)+' → '+repairStatusLabel(e.afterStatus)));
+ const log=fold('အသေးစိတ်',e.before?div('detail','မပြင်မီ\n'+descriptions(e.before)+'\n\nပြင်ပြီးနောက်'):null,div('detail',descriptions(s)));
+ for(const m of e.stockMoves||[])log.append(line(m.name,m.from+' → '+m.to));
+ box.append(log);
+ const r=byId.get(e.targetId);if(r&&isTicket(r)&&!r.deletedAt)box.append(btn('မူရင်းမှတ်တမ်း',()=>go('ticket',{id:r.id}),'link'));
+ return box;
+}
+function customerView(){
+ if(view.name==='profile'){
+  const c=people.find(x=>x.key===view.key);
+  if(!c){body.append(info('မူလမှတ်တမ်း ပြောင်းလဲသွားပါပြီ။ Customer စာရင်း ပြန်ဖွင့်ပါ။'));return}
+  body.append(card(head(c.name||'အမည်မပါ',c.phone||'ဖုန်းမပါ','blue'),info('ဖုန်းပြင် '+c.repairs+' ကြိမ် · အရောင်း '+c.sales+' ဘောင်ချာ'),
+   line('အရောင်းတန်ဖိုး',money(c.total)),line('ပြင်ခနှင့် အရောင်း ရပြီးငွေ',money(c.paid),'green'),line('ကျန်ငွေ',money(c.due),'gold'),
+   c.unknown?info('ငွေစာရင်းမစုံသေး '+c.unknown+' ခု'):null,
+   linked(c)?buttons(...['repair','sale'].map(k=>editBtn(k==='repair'?'ဖုန်းလက်ခံမယ်':'အရောင်းမှတ်မယ်',()=>go('edit',{kind:k,contact:{name:c.name,phone:c.phone}})))):info('နာမည်နှင့် နံပါတ်စုံအောင် မူရင်းမှတ်တမ်းမှာ ပြင်နိုင်တယ်။')));
+  limited(body,c.records,ticketCard);return;
+ }
+ const found=people.filter(c=>(!view.filter||(linked(c)?'linked':'single')===view.filter)&&c.records.some(r=>matches(r,view.q)));
+ body.append(info('နာမည်နဲ့ ဖုန်းနံပါတ် နှစ်ခုလုံးတူမှ ပေါင်းထားတယ်။ Customer '+found.filter(linked).length+' ဦး · အချက်အလက်မစုံ '+found.filter(c=>!linked(c)).length+' ခု'));
+ limited(body,found,c=>card(head(nameLine(c),linked(c)?c.lastDate:'မစုံသေး','blue'),info('ဖုန်းပြင် '+c.repairs+' ကြိမ် · အရောင်း '+c.sales+' ဘောင်ချာ'),
+  line('အရောင်း '+money(c.total),'ကျန် '+money(c.due),'gold'),btn('မှတ်တမ်း ကြည့်မယ်',()=>go('profile',{key:c.key}),'wide')));
+}
+function commerce(inRange){
+ const stock=view.name==='stock',q=view.q,f=view.filter;
+ const rows=stock?products.filter(p=>matches(p,q)&&(!f||(f==='low'?low(p):!p.stock))):list.filter(r=>r.kind==='expense'&&inRange(r.date)&&matches(r,q)).sort(recent);
+ body.append(editBtn(stock?'＋ ပစ္စည်းအသစ်':'＋ အသုံးစရိတ်မှတ်မယ်',()=>go(stock?'product':'expense'),'primary wide'),
+  info(stock?rows.length+' မျိုး · လက်ကျန်အရင်း '+money(sum(rows,p=>p.stock*p.cost)):'အသုံးစရိတ် '+money(sum(rows.filter(live),r=>r.amount))));
+ limited(body,rows,r=>stock?card(head(r.name,r.stock+' ခု',low(r)?'gold':'green'),info(r.sku+' · အနည်းဆုံး '+r.minimum+(r.showInCatalog?' · ဈေးစာရင်းတွင် ပြမည်':'')),
+  line('အရင်း '+money(r.cost),'ရောင်းဈေး '+money(r.price)),buttons(editBtn('Stock ထပ်ဖြည့် / ပြင်',()=>go('product',{id:r.id})),btn('History',()=>go('history',{q:r.id}))),
+  low(r)?div('warning',r.stock?'လက်ကျန် နည်းနေပြီ':'လက်ကျန် ကုန်နေပြီ'):null):
+  card(head(r.title,money(r.amount)),info([r.date,r.category,r.voided?'ပယ်ဖျက်ပြီး':''].join(' · ')),
+   buttons(live(r)?editBtn('ပြင်မယ်',()=>go('expense',{id:r.id})):null,actionButton(r,r.voided?'undo_cancelled':'cancelled'))));
+}
+function reportView(){
+ const s=report(list,view.from,view.to);
+ const bills=card(head('အရောင်းနှင့် ပြင်ခ','MMK','blue'),line('အရောင်း '+s.sales.length+' ဘောင်ချာ',money(s.income)),line('ပြန်အပ်ပြီး '+s.repairs.length+' လုံး',money(s.fees)),
+  line('ကျသင့်ငွေ ပေါင်း',money(s.income+s.fees),'gold'),info('အရောင်းရက်နှင့် ဖုန်းပြန်အပ်ရက်အလိုက် တွက်ထားသည်။ မှတ်တမ်းဟောင်းမှာ ပြန်အပ်ရက်မရှိလျှင် လက်ခံရက်ကို သုံးထားသည်။'));
+ if(PRO)bills.append(line('မှတ်ထားသည့် တိုက်ရိုက်အရင်း',money(s.direct)),line('ဆိုင်အသုံးစရိတ်',money(s.overhead)),line('ခန့်မှန်းအမြတ်',money(s.net),s.net<0?'bad':'green'),
+  s.missing?div('warning','အရင်း သို့မဟုတ် ပြင်ခ မစုံသော ဘောင်ချာ '+s.missing+' ခုရှိလို့ အမြတ် မတွက်သေးပါ။'):info('အရောင်းနှင့် ပြင်ခမှ အရင်းနှင့် ဆိုင်အသုံးစရိတ် နုတ်ထားသည်။'));
+ if(s.unknown)bills.append(info('ကာလအတွင်း မှတ်တမ်းတင်ထားပြီး ငွေရှင်းမှု မသိရသေး '+s.unknown+' ခု'));
+ if(s.unpriced)bills.append(info('ပြင်ခ မသတ်မှတ်ရသေး '+s.unpriced+' ခု'));
+ const cash=card(head('ငွေလက်ခံစာရင်း','ငွေရှင်းရက်အလိုက်','green'),line('လက်ခံငွေ',money(s.received)),line('ပြန်အမ်းငွေ',money(s.refunds)),
+  line('အမ်းငွေနုတ်ပြီး',money(s.collected),'green'),...[...s.byMethod].map(([key,v])=>line(methodLabel(key),money(v))));
+ if(PRO)cash.append(line('ဆိုင်အသုံးစရိတ် နုတ်ပြီး',money(s.collected-s.overhead)),info('Stock ဝယ်ငွေနှင့် အရင်းပေးချေမှု မပါဝင်ပါ။'));
+ cash.append(info('ကြိုတင်ငွေ ပါဝင်သည်။ ငွေလက်ခံမှု မသိရသေးသည့် မှတ်တမ်းဟောင်းများ မပါဝင်ပါ။'));
+ const best=card(head('အရောင်းရဆုံး ပစ္စည်းများ'),...s.best.slice(0,12).map(x=>line(x.name+' · '+x.qty+' ခု',money(x.revenue))));
+ body.append(cash,bills);if(s.best.length)body.append(best);
+ body.append(info('ပယ်ဖျက်ထားသော၊ ဖျက်ပုံးရှိသော မှတ်တမ်းများ ဖယ်ထားသည်။ မြန်မာစံတော်ချိန်ဖြင့် တွက်သည်။'),btn('စာရင်းထုတ်ရန် · CSV',()=>exportCSV(s),'wide'));
+}
+
+// forms
+function contacts(f){
+ const raw=f.elements,phone=cleanPhone(raw.phone.value),name=normalizeSearch(raw.name.value),number=canonicalPhone(phone);
+ const target=f.querySelector('.contactOptions');target.replaceChildren();
+ if(!phone&&!name)return;
+ const candidates=people.filter(linked);
+ const exact=candidates.find(c=>canonicalPhone(c.phone)===number&&normalizeSearch(c.name)===name);
+ if(exact){target.append(div('tip','မှတ်တမ်းရှိပြီး · '+nameLine(exact)+' · ကျန်ငွေ '+money(exact.due)));return}
+ if(number&&name&&candidates.some(c=>canonicalPhone(c.phone)===number))target.append(div('warning','ဒီနံပါတ်နဲ့ အခြားနာမည်ရှိတယ်။ ဒီအတိုင်းသိမ်းရင် သီးခြားလူအဖြစ် ထားမယ်။'));
+ if(phone&&!number&&digitsOnly(phone).length>=7)target.append(info('နံပါတ်ပုံစံကို စစ်ပါ။ မကိုက်ညီလျှင် သီးခြားထားမည်။'));
+ const hits=candidates.filter(c=>(name&&searchIn(name,[c.name]))||(phone&&searchIn(phone,[c.phone],[c.phone]))).slice(0,4);
+ if(hits.length)target.append(div('options',...hits.map(c=>btn(nameLine(c),()=>{raw.name.value=c.name;raw.phone.value=c.phone;formDirty=true;contacts(f)}))));
+}
+function addRow(part=false,x={},focus=false){
+ const host=$(part?'partItems':'saleItems');
+ if(host.children.length>=100)return notify('ဘောင်ချာတစ်ခုတွင် ၁၀၀ မျိုးအထိ ထည့်နိုင်သည်။',true);
+ const row=div('item'),name=input('rowName',x.item),qty=input('qty',x.qty??1,'amount'),price=input('price',x.price,'amount'),cost=input('unitCost',x.cost,'amount');
+ name.placeholder='ပစ္စည်းအမည်';price.placeholder='ရောင်းဈေး';cost.placeholder='မသိလျှင် ဗလာ';
+ const picker=choose('stockId',{'':part?'Stock မှ ရွေးမယ်':'ကိုယ်တိုင်ရေးမယ် · လက်ကျန်မနုတ်ပါ',...Object.fromEntries(products.map(p=>[p.id,p.sku+' · '+p.name+' ('+p.stock+')']))},x.stockId||'');
+ const remove=btn('ဖယ်မယ်',()=>{
+  if(!part&&host.children.length===1)return notify('အနည်းဆုံး ပစ္စည်းတစ်ခု ထည့်ပါ။',true);
+  row.remove();formDirty=true;calculate();
+ },'danger');
+ const total=div('amount');
+ row.append(div('line',el('h3'),remove));
+ if(PRO)row.append(label('Stock',picker));
+ if(!part)row.append(label('ပစ္စည်းအမည်',name));
+ row.append(div('grid',label('အရေအတွက်',qty),label(part?'တစ်ခုအရင်း (Ks)':'တစ်ခုဈေး (Ks)',part?cost:price)));
+ if(!part)row.append(label('တစ်ခုအရင်း (Ks)',cost));
+ row.append(total);host.append(row);
+ function bind(){
+  const product=byId.get(picker.value);
+  name.readOnly=!!product;cost.readOnly=!!product;
+  if(product){
+   name.value=product.name;cost.value=product.cost;price.value=product.price;
+  }else{name.value='';cost.value='';price.value=''}
+  calculate();
+ }
+ name.readOnly=cost.readOnly=!!x.stockId;picker.onchange=bind;
+ row.parts={name,qty,price,cost,picker,total};if(focus){formDirty=true;(PRO?picker:name).focus()}
+ calculate();
+}
+function readRows(part){
+ return [...$(part?'partItems':'saleItems').children].map((row,i)=>{
+  const {name,qty,price,cost,picker,total}=row.parts;
+  row.querySelector('h3').textContent=(part?'အပိုပစ္စည်း ':'ပစ္စည်း ')+(i+1);
+  const stockId=picker.value,item=name.value.trim();
+  
+  if(!item||part&&!stockId||stockId&&!byId.has(stockId))throw Error('ပစ္စည်း '+(i+1)+' အမည် သို့မဟုတ် Stock ရွေးပါ။');
+  const unit=amount(cost.value,'တစ်ခုအရင်း',!part&&!stockId);
+  const n=amount(qty.value,'အရေအတွက်',false,1,1000000),p=part?unit:amount(price.value,'တစ်ခုဈေး');
+  if(!Number.isSafeInteger(n*p)||!Number.isSafeInteger(n*unit))throw Error('ပမာဏ များလွန်းသည်။');
+  total.textContent=money(n*p);
+  const out={item,qty:n,cost:unit,stockId};
+  if(!part)Object.assign(out,{price:p,lineTotal:n*p});
+  return out;
+ });
+}
+function calculate(){
+ if(!activeKind)return;
+ const f=activeKind==='repair'?repair:sale;
+ const a=f.elements,mode=a.payMode.value;
+ f.querySelector('.initialPayment').hidden=!!editing;
+ f.querySelector('.firstAmount').hidden=mode!=='partial';f.querySelector('.method').hidden=mode==='none';
+ $('partCount').textContent='('+$('partItems').children.length+')';
+ let total=null;
+ for(const [id,part] of [['partItems',true],['saleItems',false]]){
+  [...$(id).children].forEach((row,i)=>{
+   row.querySelector('h3').textContent=(part?'အပိုပစ္စည်း ':'ပစ္စည်း ')+(i+1);
+   const {qty,cost,price,total}=row.parts;
+   try{total.textContent=money(amount(qty.value,'',false,1)*amount((part?cost:price).value))}catch{total.textContent='—'}
+  });
+ }
+ try{
+  if(f===sale){total=sum(readRows(false),x=>x.lineTotal);$('saleTotal').textContent='စုစုပေါင်း '+money(total)}
+  else{total=amount(a.fee.value,'ပြင်ခ',true);readRows(true)}
+ }catch{if(f===sale)$('saleTotal').textContent='စုစုပေါင်း —'}
+ const hint=f.querySelector('.payHint');
+ if(editing){hint.textContent=tracked(editing)?'လက်ခံထားပြီး '+money(paid(editing))+' · ငွေထပ်ယူ / ပြန်အမ်းရန် အသေးစိတ်ထဲ ဝင်ပါ။':'ငွေရှင်းထားမှု မသိရသေးပါ။ အသေးစိတ်ထဲမှ သတ်မှတ်ပါ။';return}
+ try{
+  const received=mode==='full'?total:mode==='none'?0:amount(a.firstAmount.value);
+  hint.textContent=total==null?(f===repair?'ပြင်ခ မသတ်မှတ်ရသေးလည်း စရံယူနိုင်သည်။':'ပစ္စည်းစာရင်း ဖြည့်ပါ။'):
+   received>total?'လက်ခံငွေ များနေသည်။':'ရငွေ '+money(received)+' · ကျန်ငွေ '+money(total-received);
+ }catch{hint.textContent='စရံ သို့မဟုတ် လက်ခံငွေ ဖြည့်ပါ။'}
+}
+function prepareEditor(){
+ const kind=view.kind,r=view.id?byId.get(view.id):null;
+ if(view.id&&!live(r)){back();notify(conflict,true);return}
+ activeKind=kind;editing=r;
+ const f=kind==='repair'?repair:sale;repair.hidden=f!==repair;sale.hidden=f!==sale;
+ $('saleItems').replaceChildren();$('partItems').replaceChildren();$('partsArea').open=false;
+ f.reset();const a=f.elements;a.date.value=today();a.date.max=today();a.phone.value='09';a.payMode.value=f===repair?'none':'full';
+ if(r||view.contact){
+  const source=r||view.contact;
+  for(const key of ['date','name','phone','model','issue','serial','fee','cost','note','warranty'])if(a[key]&&source[key]!=null)a[key].value=source[key];
+ }
+ if(f===sale)for(const x of r?saleItemsOf(r):[{}])addRow(false,x);
+ if(f===repair&&r?.parts?.length){$('partsArea').open=true;for(const x of r.parts)addRow(true,x)}
+ $('formTitle').textContent=kind==='repair'?(r?'ဖုန်းမှတ်တမ်း ပြင်မယ်':'ဖုန်းလက်ခံမယ်'):(r?'အရောင်း ပြင်မယ်':'အရောင်းမှတ်မယ်');
+ contacts(f);calculate();lockUI();
+}
+function readTicket(f){
+ const raw=Object.fromEntries(new FormData(f)),r={kind:activeKind,date:checkDate(raw.date),name:raw.name.trim(),phone:cleanPhone(raw.phone),note:raw.note.trim(),warranty:raw.warranty.trim()};
+ if(f===repair){
+  Object.assign(r,{serial:raw.serial.trim(),model:raw.model.trim(),issue:raw.issue.trim(),fee:amount(raw.fee,'ပြင်ခ',true),cost:amount(raw.cost,'အခြားအရင်း',true),parts:readRows(true)});
+  if(!r.name||!r.model||!r.issue)throw Error('နာမည်၊ Model နဲ့ Error ဖြည့်ပါ။');
+  if(!editing)Object.assign(r,{repairStatus:'received',repairStatusNote:'',statusUpdatedAt:serverTimestamp(),statusUpdatedBy:owner});
+ }else{
+  const items=readRows(false),total=sum(items,x=>x.lineTotal);
+  if(!items.length)throw Error('ပစ္စည်း ထည့်ပါ။');
+  Object.assign(r,{items,total,item:items.map(x=>x.item).join(' / '),totalQty:sum(items,x=>x.qty),qty:items.length===1?items[0].qty:1,price:items.length===1?items[0].price:total});
+ }
+ if(!editing){
+  r.paymentLog=[];
+  const m=raw.payMode;
+  if(m==='full'&&charge(r)==null)throw Error('အပြည့်ပေးချေလျှင် ပြင်ခ ဖြည့်ပါ။');
+  if(m==='partial'||m==='full'&&charge(r)>0)r.paymentLog=payment(r,{method:raw.method,date:r.date,amount:m==='partial'?raw.firstAmount:charge(r)});
+ }
+ if(r.kind==='sale'||r.parts?.length)costs(r);
+ if(editing&&charge(editing)!=null&&charge(r)==null&&paid(editing)>0)throw Error('ပေးထားငွေရှိလို့ ပြင်ခကို ဗလာ မထားနိုင်ပါ။');
+ validateTicket({...editing,...r});
+ return r;
+}
+for(const form of [repair,sale]){
+ const change=e=>{formDirty=true;if(['name','phone'].includes(e.target.name))contacts(form);calculate()};
+ form.oninput=form.onchange=change;
+ form.onsubmit=e=>{
+  e.preventDefault();if(busy)return;
+  try{
+   const r=readTicket(form),old=editing;
+   if(!old&&debt(r)&&!canonicalPhone(r.phone)&&!confirm('ကျန်ငွေရှိပေမယ့် ဖုန်းနံပါတ် မပြည့်စုံပါ။ ဆက်သိမ်းမလား။'))return;
+   const action=old?'edited':creation(r);
+   write(()=>commit(old,r,action,r.paymentLog?.length?{payment:r.paymentLog[0]}:{}),id=>{
+    if(old&&trail.at(-1)?.name==='ticket')back();else go('ticket',{id},true);
+   });
+  }catch(e){notify(e.message,true)}
+ };
+}
+$('addSaleItem').onclick=()=>addRow(false,{},true);
+$('addPart').onclick=()=>{if(!products.length)return notify('Stock ထဲတွင် ပစ္စည်းအရင်ထည့်ပါ။',true);addRow(true,{},true)};
+$('issueSuggestions').onclick=e=>{
+ const issue=e.target.dataset.issue;if(!issue)return;const a=repair.elements.issue;
+ if(!a.value.includes(issue))a.value=[a.value.trim(),issue].filter(Boolean).join(' / ');formDirty=true;a.focus();
+};
+
+function sheet(){
+ const n=view.name,r=byId.get(view.id),f=el('form','panel narrow'),d=today();
+ if(view.id&&!live(r)){back();notify(conflict,true);return}
+ body.append(f);f.oninput=f.onchange=()=>{formDirty=true};
+ const dateField=()=>field('ရက်စွဲ','date',r?.date||d,'date');
+ let submit;
+ if(n==='settings'){
+  const old=shop.id?shop:null;
+  f.append(field('ဆိုင်အမည်','name',shop.name),field('ဖုန်းနံပါတ်','phone',shop.phone,'tel'),field('ဆိုင်လိပ်စာ','address',shop.address,'text',350),field('ဘောင်ချာအောက်ခြေစာသား','footer',shop.footer,'text',350));
+  submit=x=>write(()=>commit(old,{kind:'shop',...x},'shop_changed',{},'shop-profile'));
+ }
+ if(n==='payment'){
+  const legacy=!tracked(r),initial=legacy?'verify':due(r)===0?'refund':'pay';
+  const type=choose('mode',legacy?{verify:'ရထားပြီးငွေ အတည်ပြုရန်'}:paid(r)>0?{pay:'ထပ်လက်ခံမယ်',refund:'ပြန်အမ်းမယ်'}:{pay:'လက်ခံမယ်'},initial);
+  f.append(head(ticketName(r),refCode(r)),info(nameLine(r)),line('ကျသင့်ငွေ',money(charge(r))),line('လက်ခံပြီး',money(paid(r))),line('ကျန်ငွေ',money(due(r)),'gold'));
+  if(legacy)f.append(div('warning','ယခင်က ရထားပြီးငွေနဲ့ တကယ်ရတဲ့ရက်ကို အတည်ပြုပါ။ လုံးဝမရသေးပါက 0 ရိုက်ပါ။ ရက်စွဲမသိသေးရင် မဖြည့်သေးပါနဲ့။'));
+  f.append(label('လုပ်ဆောင်မှု',type),field('ငွေပမာဏ (Ks)','amount',!legacy&&due(r)>0?due(r):'','amount'),field('ငွေရှင်းရက်','date',legacy?r.date:d,'date'),
+   label('ငွေပေးချေပုံ',choose('method',methodNames)),field('မှတ်ချက် / အမ်းရသည့်အကြောင်း','reason',''));
+  type.onchange=()=>{f.elements.amount.value=''};
+  submit=x=>{
+   const refund=x.mode==='refund',zero=legacy&&amount(x.amount)===0;
+   const paymentLog=zero?[]:payment(r,{...x,refund});
+   const p=paymentLog.at(-1);
+   if(!confirm((refund?'ငွေပြန်အမ်း ':'ငွေလက်ခံမှု အတည်ပြု ')+money(Math.abs(p?.amount||0))+' · '+x.date+' · '+methodLabel(x.method)+' ?'))return;
+   write(()=>commit(r,{paymentLog},legacy?'verified':refund?'refund':'payment_received',{payment:p||null}));
+  };
+ }
+ if(n==='change'){
+  f.append(head(ticketName(r),nameLine(r)),info(payState(r)),label('အခြေအနေ',choose('status',Object.fromEntries(REPAIR_STATUSES.map(x=>[x.value,x.label])),repairStatusValue(r))),
+   field('အကြောင်းရင်း / မှတ်ချက်','note',r.repairStatusNote,'text',500),field('ပြင်ခ (Ks) · အခမဲ့ဆို 0','fee',r.fee,'amount'));
+  f.elements.status.onchange=()=>{f.elements.note.value=''};
+  submit=x=>{
+   const updated={...r,fee:amount(x.fee,'ပြင်ခ',true)};
+   if(r.fee!=null&&updated.fee==null&&paid(r)>0)throw Error('ပြင်ခ ထည့်ပါ။');
+   const patch=nextStatus(updated,x.status,x.note.trim());patch.fee=updated.fee;
+   if((closed(r)||FINAL_REPAIR_STATUSES.has(x.status))&&!confirm(repairStatusLabel(x.status)+' · '+payState(updated)+' ။ ဆက်လုပ်မလား။'))return;
+   write(()=>commit(r,patch,'status_changed',{beforeStatus:repairStatusValue(r),afterStatus:x.status,statusNote:patch.repairStatusNote}));
+  };
+ }
+ if(n==='product'){
+  f.append(field('ပစ္စည်းအမည်','name',r?.name),field('ပစ္စည်းကုဒ် (ဥပမာ USB-01)','sku',r?.sku),div('grid',field('တစ်ခုအရင်း (Ks)','cost',r?.cost,'amount'),field('တစ်ခုဈေး (Ks)','price',r?.price,'amount')));
+  f.elements.sku.readOnly=!!r;
+  if(r)f.append(info('လက်ရှိ '+fmt(r.stock)+' ခု'),label('လုပ်ဆောင်မှု',choose('mode',{add:'အရေအတွက် ထပ်ဖြည့်',count:'လက်တွေ့ရေတွက်ပြီး လက်ကျန်ပြင်'})));
+  f.append(field(r?'အရေအတွက် · ဈေးပဲပြင်ရင် 0':'စလက်ကျန်','qty','','amount'),field('လက်ကျန်နည်း သတိပေးမည့် အရေအတွက်','minimum',r?.minimum,'amount'),field('အကြောင်းရင်း / မှတ်ချက်','reason',''));
+  f.append(label('မျှဝေမည့် ဈေးနှုန်းစာရင်း',choose('catalogue',{no:'မပြပါ',yes:'လက်ကျန်ရှိရင် ပြမယ်'},r?.showInCatalog?'yes':'no')));
+  submit=x=>{const patch=stockPatch(r,x);write(()=>commit(r,patch,r?'stock_changed':'stock_added',{reason:x.reason},'sku-'+patch.sku))};
+ }
+ if(n==='expense'){
+  f.append(info('အရင်းထဲ ထည့်ပြီးသား ပစ္စည်းဖိုးနှင့် Stock ဝယ်ရင်းငွေကို ထပ်မထည့်ပါနှင့်။'),dateField(),
+   label('အမျိုးအစား',choose('category',Object.fromEntries(['ဆိုင်ခန်းငှား','လစာ','မီး / ရေ / အင်တာနက်','သယ်ယူပို့ဆောင်ရေး','အထွေထွေ'].map(t=>[t,t])),r?.category)),
+   field('အသေးစိတ်','title',r?.title),field('သုံးငွေ (Ks)','amount',r?.amount,'amount'));
+  submit=x=>{const patch={kind:'expense',title:x.title.trim()||x.category,date:checkDate(x.date),category:x.category,amount:amount(x.amount,'သုံးငွေ',false,1)};
+   write(()=>commit(r,patch,r?'edited':'expense_added'))};
+ }
+ const save=editBtn('သိမ်းမယ်',null,'primary wide');save.type='submit';f.append(save);
+ f.onsubmit=e=>{e.preventDefault();try{submit(Object.fromEntries(new FormData(f)))}catch(err){notify(err.message,true)}};
+ lockUI();
+}
+
+// export
+// Public outputs are allowlisted. Internal notes, unit costs and the rest of the ledger stay private.
+function receipt(r){
+ const rows=[r.kind==='sale'?'အရောင်းဘောင်ချာ':closed(r)?'ဖုန်းပြန်အပ် ဘောင်ချာ':'ဖုန်းလက်ခံ ဘောင်ချာ',
+  refCode(r)+'   ·   '+r.date,r.name,r.phone];
+ if(r.kind==='sale')for(const x of saleItemsOf(r))rows.push(x.item+'   '+fmt(x.qty)+' × '+fmt(x.price)+'   '+money(x.qty*x.price));
+ else rows.push(r.model,r.issue,repairStatusLabel(repairStatusValue(r)),r.closedDate?'ပြန်အပ်ရက် '+r.closedDate:'');
+ rows.push('ကျသင့်ငွေ   '+(charge(r)==null?'မသတ်မှတ်ရသေး':money(charge(r))));
+ if(tracked(r))rows.push('ပေးပြီးငွေ   '+money(paid(r)),due(r)!=null?'ကျန်ငွေ   '+money(due(r)):'');
+ else rows.push('ယခင်ငွေရှင်းမှု မသိရသေးပါ။');
+ if(r.warranty)rows.push('အာမခံ   '+r.warranty);
+ if(shop.footer)rows.push('\n'+shop.footer);
+ return rows.filter(Boolean).join('\n');
+}
+function catalogue(){
+ const items=products.filter(r=>r.showInCatalog===true&&r.stock>0);
+ return ['ဈေးနှုန်းစာရင်း · '+today(),...items.map(r=>r.name+'   '+money(r.price)),!items.length?'မျှဝေရန် ပစ္စည်း မရှိသေးပါ။':''].filter(Boolean).join('\n');
+}
+function showPaper(text){
+ const title=shop.name||'MY LIFE OS',message=[shop.phone,shop.address,'\n'+text].filter(Boolean).join('\n');
+ const paper=div('paper',el('strong','',title),message);
+ const full=title+'\n'+message;
+ const copy=async()=>{try{await navigator.clipboard.writeText(full);notify('ကူးယူပြီးပြီ။')}catch{prompt('စာသားကို ကူးယူပါ။',full)}};
+ const share=async()=>{try{await navigator.share({title,text:full})}catch(e){if(e.name!=='AbortError')await copy()}};
+ body.append(paper,buttons(btn('Print / PDF',()=>{$('printArea').replaceChildren(paper.cloneNode(true));window.print()},'primary'),btn('Copy',copy),navigator.share?btn('Share',share):null));
+ body.append(info(view.name==='catalog'?'Stock ပြင်သည့်နေရာမှ မျှဝေရန် ရွေးထားပြီး လက်ကျန်ရှိသည့် ပစ္စည်းများသာ ပြမည်။':'ဖောက်သည် အချက်အလက် ပါသဖြင့် မျှဝေမည့်သူ စစ်ပါ။'));
+}
+window.addEventListener('afterprint',()=>$('printArea').replaceChildren());
+function download(name,content,type){
+ const url=URL.createObjectURL(new Blob([content],{type})),a=el('a');
+ a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);
+}
+function exportCSV(s){
+ const rows=[['Type','Date','Reference','Description','Bill (Ks)','Direct cost (Ks)','Payment (Ks)','Method','Expense (Ks)']];
+ for(const r of [...s.sales,...s.repairs])rows.push([r.kind,r.closedDate||r.date,refCode(r),ticketName(r),charge(r),costs(r),'','','']);
+ for(const p of s.payments)rows.push([p.amount<0?'refund':'payment',p.date,refCode(p.ref),ticketName(p.ref),'','',p.amount,methodLabel(p.method),'']);
+ for(const x of s.expenses)rows.push(['expense',x.date,x.id,x.title,'','','','',x.amount]);
+ const protect=v=>'"'+(typeof v==='string'&&/^[\s\u0000-\u001f]*[=+\-@]/.test(v)?"'":'')+String(v??'').replace(/"/g,'""')+'"';
+ download('Shop-'+(view.from||'all')+'-'+(view.to||'all')+'.csv','\uFEFF'+rows.map(row=>row.map(protect).join(',')).join('\r\n'),'text/csv;charset=utf-8');
+}
+function backupView(){
+ body.append(card(head('Backup · JSON',list.length+' records'),div('warning','ဖုန်းနံပါတ်၊ မှတ်ချက်နဲ့ ငွေစာရင်းတွေ ပါတယ်။ ကိုယ်ပိုင်စက်မှာ သီးသန့်သိမ်းပါ။ GitHub ထဲ မတင်ပါနှင့်။'),
+  info('Firebase မှ လက်ရှိရရှိထားတဲ့ စာရင်းနဲ့ History မိတ္တူဖြစ်တယ်။ အလိုအလျောက် ပြန်သွင်းခြင်း မပါသေးပါ။'),
+  editBtn('JSON ဖိုင် သိမ်းမယ်',()=>{
+   if(!synced)return;
+   const data={app:'MY LIFE OS',version:VERSION,exportedAt:new Date().toISOString(),records:list};
+   download('MY-LIFE-OS-'+today()+'.json',JSON.stringify(data,null,2),'application/json');
+  },'primary wide')));
+}
+
+// login
 const modelInput=$('repairModel'), brandOptions=$('brandOptions');
 function hideBrands(){brandOptions.hidden=true;brandOptions.replaceChildren();modelInput.setAttribute('aria-expanded','false');}
 function pickBrand(brand){modelInput.value=brand+' ';if(!$('editor').hidden&&!busy)formDirty=true;hideBrands();modelInput.focus();}
@@ -30,526 +910,6 @@ modelInput.addEventListener('keydown',e=>{if(e.key==='Escape'){hideBrands();}els
 brandOptions.addEventListener('keydown',e=>{const buttons=[...brandOptions.querySelectorAll('button')],i=buttons.indexOf(document.activeElement);if(e.key==='Escape'){hideBrands();modelInput.focus();}else if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();const n=i+(e.key==='ArrowDown'?1:-1);if(n<0)modelInput.focus();else buttons[Math.min(n,buttons.length-1)]?.focus();}});
 $('brandWrap').addEventListener('focusout',e=>{if(e.relatedTarget&&!$('brandWrap').contains(e.relatedTarget))hideBrands();});
 document.addEventListener('pointerdown',e=>{if(!$('brandWrap').contains(e.target))hideBrands();});
-
-let list=[],unsub=null,synced=false,busy=false,editing=null,activeKind=null,session=0,formDirty=false;
-const today=()=>{const d=new Date();return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`};
-const fmt=n=>Number(n||0).toLocaleString('en-US');
-function status(s,cls=''){ $('status').textContent=s;$('status').className=cls; }
-function setSync(ok){synced=ok;for(const b of document.querySelectorAll('#editor button[type=submit],#newRepair,#newSale'))b.disabled=!ok||busy;}
-function recordList(){return list.filter(r=>r.kind==='repair'||r.kind==='sale');}
-function activeRecordList(){return recordList().filter(r=>!r.deletedAt);}
-function activeRepairList(){return activeRecordList().filter(r=>r.kind==='repair'&&!r.voided&&!FINAL_REPAIR_STATUSES.has(repairStatusValue(r)));}
-function activeSaleList(){return activeRecordList().filter(r=>r.kind==='sale');}
-function permanentDeleteEntries(){return historyEntries().filter(e=>e.action==='permanently_deleted');}
-function trashedRecordList(){return recordList().filter(r=>!!r.deletedAt);}
-function showHome(force=false){if(!$('editor').hidden&&formDirty&&!force&&!confirm('မသိမ်းရသေးသော အချက်အလက်များ ပျောက်သွားနိုင်ပါသည်။ မထွက်ခင် သေချာပါသလား?'))return;formDirty=false;hideBrands();editing=null;activeKind=null;$('home').hidden=false;$('editor').hidden=true;$('historyPage').hidden=true;$('recyclePage').hidden=true;$('receivedPage').hidden=true;$('deletedPage').hidden=true;$('salesPage').hidden=true;$('customerPage').hidden=true;$('customerProfilePage').hidden=true;$('formError').textContent='';render();}
-function saleItemsOf(record){
- if(Array.isArray(record?.items)&&record.items.length){
-  return record.items.map(x=>({item:String(x.item??x.name??'').trim(),qty:Number(x.qty??1),price:Number(x.price??0)}));
- }
- if(record?.item)return [{item:String(record.item),qty:Number(record.qty??1),price:Number(record.price??0)}];
- return [{item:'',qty:1,price:0}];
-}
-function saleTotalOf(record){
- const stored=Number(record?.total);
- if(record?.total!==undefined&&Number.isSafeInteger(stored)&&stored>=0)return stored;
- return saleItemsOf(record).reduce((sum,x)=>sum+(Number(x.qty)||0)*(Number(x.price)||0),0);
-}
-function renumberSaleItems(){
- const rows=[...$('saleItems').querySelectorAll('.sale-item-row')];
- rows.forEach((row,index)=>{row.querySelector('.sale-item-number').textContent=`ပစ္စည်း ${index+1}`;row.querySelector('.sale-item-remove').disabled=rows.length===1;});
-}
-function addSaleItemRow(item={},focus=false,markDirty=false){
- const host=$('saleItems');if(host.querySelectorAll('.sale-item-row').length>=100){$('formError').textContent='ဘောင်ချာတစ်ခုတွင် ပစ္စည်းအမျိုးအစား ၁၀၀ ခုအထိသာ ထည့်နိုင်ပါသည်။';return;}
- const row=document.createElement('article');row.className='sale-item-row';
- const head=document.createElement('div');head.className='sale-item-head';
- const number=document.createElement('strong');number.className='sale-item-number';
- const remove=document.createElement('button');remove.type='button';remove.className='sale-item-remove danger';remove.textContent='ဖယ်ရှား';remove.setAttribute('aria-label','ဒီပစ္စည်းကို ဖယ်ရှားရန်');
- head.append(number,remove);row.append(head);
- const nameLabel=document.createElement('label');nameLabel.textContent='ပစ္စည်းအမည်';
- const name=document.createElement('input');name.type='text';name.maxLength=150;name.required=true;name.autocomplete='off';name.placeholder='ဥပမာ - Ear Pod';name.dataset.saleField='item';name.value=String(item.item||'');nameLabel.append(name);row.append(nameLabel);
- const grid=document.createElement('div');grid.className='sale-item-grid';
- const qtyLabel=document.createElement('label');qtyLabel.textContent='အရေအတွက်';
- const qty=document.createElement('input');qty.type='number';qty.min='1';qty.max='1000000';qty.step='1';qty.required=true;qty.inputMode='numeric';qty.dataset.saleField='qty';qty.value=String(item.qty??1);qtyLabel.append(qty);
- const priceLabel=document.createElement('label');priceLabel.textContent='တစ်ခုဈေး (Ks)';
- const price=document.createElement('input');price.type='number';price.min='0';price.max='1000000000';price.step='1';price.required=true;price.inputMode='numeric';price.dataset.saleField='price';price.value=item.price===undefined||item.price===null?'':String(item.price);priceLabel.append(price);
- grid.append(qtyLabel,priceLabel);row.append(grid);
- const lineTotal=document.createElement('div');lineTotal.className='sale-line-total';lineTotal.textContent='ပစ္စည်းစုစုပေါင်း: 0 Ks';row.append(lineTotal);
- host.append(row);renumberSaleItems();updateTotal();if(focus)name.focus();if(markDirty&&!$('editor').hidden&&!busy)formDirty=true;
-}
-function updateTotal(){
- let total=0;
- for(const row of $('saleItems').querySelectorAll('.sale-item-row')){
-  const qty=Number(row.querySelector('[data-sale-field="qty"]').value||0),price=Number(row.querySelector('[data-sale-field="price"]').value||0);
-  const line=Number.isFinite(qty)&&Number.isFinite(price)?qty*price:0;total+=line;
-  row.querySelector('.sale-line-total').textContent='ပစ္စည်းစုစုပေါင်း: '+fmt(line)+' Ks';
- }
- $('saleTotal').textContent='ဘောင်ချာစုစုပေါင်း: '+fmt(total)+' Ks';
-}
-function openForm(kind,r=null){
- if(!synced||busy)return;formDirty=false;activeKind=kind;editing=r;const f=kind==='repair'?repair:sale;f.reset();f.elements.date.value=today();
- if(kind==='repair'&&!r)f.elements.phone.value='09';
- hideBrands();
- if(r)for(const el of f.elements)if(el.name&&r[el.name]!==undefined)el.value=r[el.name];
- if(kind==='sale'){$('saleItems').replaceChildren();for(const item of (r?saleItemsOf(r):[{item:'',qty:1,price:''}]))addSaleItemRow(item,false,false);}
- $('formTitle').textContent=(kind==='repair'?'ဖုန်းလက်ခံ':'အရောင်း')+(r?' ပြင်မယ်':' မှတ်မယ်');$('formError').textContent='';$('notice').textContent='';formDirty=false;$('home').hidden=true;$('historyPage').hidden=true;$('recyclePage').hidden=true;$('receivedPage').hidden=true;$('deletedPage').hidden=true;$('salesPage').hidden=true;$('editor').hidden=false;repair.hidden=kind!=='repair';sale.hidden=kind!=='sale';updateTotal();
-}
-
-const MYANMAR_DIGITS='၀၁၂၃၄၅၆၇၈၉';
-function asciiDigits(value){return String(value??'').replace(/[၀-၉]/g,ch=>String(MYANMAR_DIGITS.indexOf(ch)));}
-function normalizeSearch(value){return asciiDigits(value).normalize('NFC').toLowerCase().replace(/[\u200B-\u200D\uFEFF]/g,'').replace(/\s+/g,' ').trim();}
-function digitsOnly(value){return asciiDigits(value).replace(/\D/g,'');}
-function phoneVariants(value){
- const digits=digitsOnly(value),variants=new Set();
- if(!digits)return [];
- variants.add(digits);
- if(digits.startsWith('95')&&digits.length>=10)variants.add('0'+digits.slice(2));
- if(digits.startsWith('0')&&digits.length>=8)variants.add('95'+digits.slice(1));
- if(digits.startsWith('9')&&digits.length>=8){variants.add('0'+digits);variants.add('95'+digits);}
- return [...variants];
-}
-function searchMatchesText(text,query,phone=''){
- const q=normalizeSearch(query);if(!q)return true;
- const haystack=normalizeSearch(text);
- const tokens=q.split(' ').filter(Boolean);
- if(tokens.every(token=>haystack.includes(token)||(/^\d{3,}$/.test(token)&&digitsOnly(phone).includes(token))))return true;
- const compactQuery=q.replace(/\s+/g,'');if(compactQuery.length>=2&&haystack.replace(/\s+/g,'').includes(compactQuery))return true;
- const alphaNumericParts=q.match(/[a-z]+|\d+/g);if(alphaNumericParts?.length>1&&alphaNumericParts.every(token=>haystack.includes(token)||(/^\d{3,}$/.test(token)&&digitsOnly(phone).includes(token))))return true;
- const raw=asciiDigits(query).trim();
- if(/^[+\d\s().-]+$/.test(raw)){
-  const queryPhones=phoneVariants(raw).filter(v=>v.length>=3),recordPhones=phoneVariants(phone);
-  if(queryPhones.some(qp=>recordPhones.some(rp=>rp.includes(qp))))return true;
- }
- return false;
-}
-function matches(r,q){
- const itemNames=Array.isArray(r.items)?r.items.map(x=>x.item||x.name||'').join(' '):'';
- const text=[r.id,r.kind==='repair'?'ဖုန်းလက်ခံ repair':'အရောင်း sale',r.date,r.name,r.phone,r.model,r.issue,r.item,itemNames,r.note,r.kind==='repair'?repairStatusLabel(repairStatusValue(r)):'',r.repairStatusNote].filter(Boolean).join(' ');
- return searchMatchesText(text,q,r.phone||'');
-}
-
-function makeRepairStatusControls(r){
- const wrap=document.createElement('div');wrap.className='repair-status-box';
- const current=document.createElement('div');current.className='repair-status-current';
- const label=document.createElement('strong');label.textContent='ပြင်ဆင်မှုအခြေအနေ';
- const badge=document.createElement('span');badge.className='repair-status-badge status-'+repairStatusValue(r);badge.textContent=repairStatusLabel(repairStatusValue(r));
- current.append(label,badge);wrap.append(current);
- const select=document.createElement('select');select.className='repair-status-select';select.setAttribute('aria-label','ပြင်ဆင်မှုအခြေအနေ ရွေးရန်');
- for(const item of REPAIR_STATUSES){const option=document.createElement('option');option.value=item.value;option.textContent=item.label;select.append(option);}
- select.value=repairStatusValue(r);wrap.append(select);
- const note=document.createElement('input');note.type='text';note.value=r.repairStatusNote||'';note.maxLength=500;note.className='repair-status-note';note.placeholder='အခြေအနေမှတ်ချက် (ဥပမာ: Charging IC စောင့်နေ)';note.setAttribute('aria-label','အခြေအနေမှတ်ချက်');wrap.append(note);
- const button=document.createElement('button');button.type='button';button.textContent='အခြေအနေ သိမ်းမယ်';button.disabled=!synced||busy;button.onclick=()=>updateRepairStatus(r,select.value,note.value.trim());wrap.append(button);
- return wrap;
-}
-function saleDetailsText(r){
- const lines=saleItemsOf(r).map((x,i)=>`${i+1}. ${x.item||'ပစ္စည်း'} — ${fmt(x.qty)} ခု × ${fmt(x.price)} Ks = ${fmt(x.qty*x.price)} Ks`);
- return [r.name?'Customer: '+r.name:'',r.phone?'Phone: '+r.phone:'',r.date||'',...lines,`စုစုပေါင်း: ${fmt(saleTotalOf(r))} Ks`,r.note||''].filter(Boolean).join('\n');
-}
-function render(){
- $('recycleCount').textContent=String(trashedRecordList().length);$('receivedCount').textContent=String(activeRepairList().length);$('salesCount').textContent=String(activeSaleList().length);$('deletedCount').textContent=String(permanentDeleteEntries().length);
- const q=normalizeSearch($('search').value);$('results').hidden=!q;$('records').replaceChildren();if(!q){$('count').textContent='';return;}
- const found=activeRecordList().filter(r=>matches(r,q)).sort((a,b)=>String(b.date).localeCompare(String(a.date))||timeMs(b.createdAt)-timeMs(a.createdAt));$('count').textContent=found.length+' records';
- if(!found.length){$('records').textContent='မှတ်တမ်း မတွေ့ပါ။';return;}
- for(const r of found){
-  const box=document.createElement('article');box.className='record';const title=document.createElement('strong');title.textContent=(r.kind==='repair'?'📱 ဖုန်းလက်ခံ • '+(r.model||'ဖုန်း'):'🛒 အရောင်း • '+(r.item||'ပစ္စည်း'))+(r.voided?' (ပယ်ဖျက်ပြီး)':'');box.append(title);
-  const kind=document.createElement('span');kind.className='record-kind';kind.textContent=r.kind==='repair'?'ဖုန်းလက်ခံ':'အရောင်း';box.append(kind);
-  const detail=document.createElement('p');detail.textContent=r.kind==='repair'?[r.name?'Customer: '+r.name:'',r.phone?'Phone: '+r.phone:'',r.date||'',r.issue?'Error: '+r.issue:'',r.note||''].filter(Boolean).join('\n'):saleDetailsText(r);box.append(detail);
-  if(r.kind==='repair'&&!r.voided)box.append(makeRepairStatusControls(r));
-  const line=document.createElement('div');line.className='record-actions';
-  if(!r.voided){const edit=document.createElement('button');edit.textContent='ပြင်မယ်';edit.disabled=!synced||busy;edit.onclick=()=>openForm(r.kind,r);const cancel=document.createElement('button');cancel.textContent='ပယ်ဖျက်မယ်';cancel.className='danger';cancel.disabled=!synced||busy;cancel.onclick=()=>voidRecord(r);line.append(edit,cancel);}else{line.append(undoCancelButton(r));}
-  const trash=document.createElement('button');trash.textContent='ဖျက်ပုံးထဲထည့်';trash.className='danger';trash.disabled=!synced||busy;trash.onclick=()=>moveToTrash(r);line.append(trash);box.append(line);$('records').append(box);
- }
-}
-
-function setBusy(v){busy=v;setSync(synced);$('back').disabled=v;$('logout').disabled=v;render();if(!$('historyPage').hidden)renderHistory();if(!$('recyclePage').hidden)renderRecycleBin();if(!$('receivedPage').hidden)renderReceived();if(!$('deletedPage').hidden)renderDeleted();if(!$('salesPage').hidden)renderSalesHistory();}
-function readForm(f,kind){
- const raw=Object.fromEntries(new FormData(f));const r={kind,date:raw.date,note:(raw.note||'').trim()};
- if(!/^\d{4}-\d{2}-\d{2}$/.test(r.date))throw Error('ရက်စွဲ စစ်ဆေးပါ။');
- if(kind==='repair'){
-  Object.assign(r,{name:raw.name.trim(),phone:(!editing&&asciiDigits(raw.phone.trim())==='09')?'':asciiDigits(raw.phone.trim()).replace(/\s+/g,' '),model:raw.model.trim(),issue:raw.issue.trim()});
-  if(!r.name||!r.model||!r.issue)throw Error('လိုအပ်သော အချက်အလက်များ ဖြည့်ပါ။');
- }else{
-  const rows=[...$('saleItems').querySelectorAll('.sale-item-row')];
-  if(!rows.length)throw Error('အနည်းဆုံး ပစ္စည်းတစ်မျိုး ထည့်ပါ။');
-  if(rows.length>100)throw Error('ဘောင်ချာတစ်ခုတွင် ပစ္စည်းအမျိုးအစား ၁၀၀ ခုအထိသာ ထည့်နိုင်ပါသည်။');
-  const items=rows.map(row=>({item:row.querySelector('[data-sale-field="item"]').value.trim(),qty:Number(row.querySelector('[data-sale-field="qty"]').value),priceText:row.querySelector('[data-sale-field="price"]').value.trim(),price:Number(row.querySelector('[data-sale-field="price"]').value)}));
-  for(const x of items){if(!x.item||!Number.isSafeInteger(x.qty)||x.qty<1||x.qty>1000000||x.priceText===''||!Number.isSafeInteger(x.price)||x.price<0||x.price>1000000000)throw Error('ပစ္စည်းအမည်၊ အရေအတွက်နှင့် တစ်ခုဈေးကို ဖြည့်ပြီး စစ်ဆေးပါ။');delete x.priceText;}
-  const total=items.reduce((sum,x)=>sum+x.qty*x.price,0);if(!Number.isSafeInteger(total))throw Error('ဘောင်ချာစုစုပေါင်းငွေ အလွန်များနေပါသည်။');
-  const totalQty=items.reduce((sum,x)=>sum+x.qty,0);
-  Object.assign(r,{name:(raw.name||'').trim(),phone:asciiDigits(raw.phone||'').replace(/\\s+/g,' ').trim(),items:items.map(x=>({...x,lineTotal:x.qty*x.price})),item:items.map(x=>x.item).join(' / '),total,qty:items.length===1?items[0].qty:1,price:items.length===1?items[0].price:total,totalQty});
- }
- return r;
-}
-function snapshotOf(r){
- const snapshot={kind:r.kind||'',date:r.date||'',note:r.note||'',name:r.name||'',phone:r.phone||'',model:r.model||'',issue:r.issue||'',item:r.item||'',qty:Number(r.qty||0),price:Number(r.price||0)};
- if(r.kind==='repair'){snapshot.repairStatus=repairStatusValue(r);snapshot.repairStatusNote=r.repairStatusNote||'';}
- else if(r.kind==='sale'){snapshot.items=saleItemsOf(r).map(x=>({...x,lineTotal:x.qty*x.price}));snapshot.total=saleTotalOf(r);snapshot.totalQty=snapshot.items.reduce((sum,x)=>sum+x.qty,0);}
- return snapshot;
-}
-
-function makeActivity(action,targetId,targetKind,date,snapshot,extra={}){return {kind:'activity',action,targetId,targetKind,date:date||today(),eventDate:today(),eventAt:serverTimestamp(),actorUid:auth.currentUser?.uid||'',snapshot,...extra};}
-async function save(e,kind){e.preventDefault();if(!synced||busy||activeKind!==kind)return;let r;try{r=readForm(e.currentTarget,kind);}catch(err){$('formError').textContent=err.message;return;}const old=editing,ref=old?doc(records,old.id):doc(records),activityRef=doc(records),legacyCreatedRef=doc(records);const token=session;setBusy(true);$('formError').textContent='';try{await runTransaction(db,async tx=>{if(old){const snap=await tx.get(ref);if(!snap.exists()||snap.data().voided||snap.data().deletedAt||snap.data().revision!==old.revision)throw Error('မှတ်တမ်း ပြောင်းလဲသွားပါသည် သို့မဟုတ် ဖျက်ပုံးထဲ ရောက်နေပါသည်။ နောက်သို့ပြန်ပြီး ပြန်ဖွင့်ပါ။');const before=snap.data();if(!before.historyInitialized){tx.set(legacyCreatedRef,makeActivity(kind==='repair'?'received':'sold',old.id,kind,before.date,snapshotOf(before),{eventAt:before.createdAt||serverTimestamp(),eventDate:before.date||today(),legacyBackfill:true,summary:'V1.2 မှတ်တမ်းမှ မူလမှတ်တမ်းကို ပြန်လည်ထည့်သွင်းထားသည်'}));}const after={...before,...r};tx.update(ref,{...r,revision:old.revision+1,historyInitialized:true,updatedAt:serverTimestamp()});tx.set(activityRef,makeActivity('edited',old.id,kind,r.date,snapshotOf(after),{before:snapshotOf(before),after:snapshotOf(after),summary:kind==='repair'?'ဖုန်းလက်ခံမှတ်တမ်း ပြင်ဆင်ခဲ့သည်':'အရောင်းမှတ်တမ်း ပြင်ဆင်ခဲ့သည်'}));}else{const snapshot=snapshotOf(r);tx.set(ref,{...r,...(kind==='repair'?{repairStatus:'received',repairStatusNote:'',statusUpdatedAt:serverTimestamp(),statusUpdatedBy:auth.currentUser?.uid||''}:{}),revision:1,voided:false,historyInitialized:true,createdAt:serverTimestamp(),updatedAt:serverTimestamp()});tx.set(activityRef,makeActivity(kind==='repair'?'received':'sold',ref.id,kind,r.date,snapshot,{summary:kind==='repair'?'ဖုန်းလက်ခံမှု အသစ်':'အရောင်းမှတ်တမ်း အသစ်'}));}});if(token!==session)return;formDirty=false;$('search').value=kind==='repair'?r.name:r.item;showHome(true);$('notice').textContent='✓ သိမ်းပြီးပါပြီ။';}catch(err){if(token===session)$('formError').textContent='သိမ်း၍မရပါ — '+err.message;}finally{if(token===session)setBusy(false);}}
-async function updateRepairStatus(r,nextStatus,note=''){
- if(!synced||busy||!r||r.kind!=='repair'||r.voided||r.deletedAt||auth.currentUser?.uid!==owner)return;
- if(!REPAIR_STATUSES.some(x=>x.value===nextStatus)){ $('notice').textContent='အခြေအနေကို ပြန်ရွေးပါ။'; return; }
- if(nextStatus==='waiting_parts'&&!note){$('notice').textContent='စောင့်နေသော အပိုပစ္စည်းအမည် သို့မဟုတ် အကြောင်းရင်းကို မှတ်ချက်ထဲ ရေးပါ။';return;}
- if(nextStatus==='cannot_repair'&&!note){$('notice').textContent='ပြင်ဆင်၍မရသည့် အကြောင်းရင်းကို မှတ်ချက်ထဲ ရေးပါ။';return;}
- if(nextStatus==='returned_unrepaired'&&!note){$('notice').textContent='မပြင်ဘဲ ပြန်အပ်ရသည့် အကြောင်းရင်းကို မှတ်ချက်ထဲ ရေးပါ။';return;}
- const currentStatus=repairStatusValue(r);
- if(FINAL_REPAIR_STATUSES.has(currentStatus)&&nextStatus!==currentStatus&&!confirm('ဒီဖုန်းကို ပြန်လည်လုပ်ဆောင်နေသော အခြေအနေသို့ ပြန်ဖွင့်မည်။ ဆက်လုပ်မလား?'))return;
- if(nextStatus==='delivered'&&currentStatus!=='delivered'&&!confirm('ဖုန်းကို Customer ထံ ပြန်အပ်ပြီးကြောင်း အတည်ပြုမလား?'))return;
- if(nextStatus==='returned_unrepaired'&&currentStatus!=='returned_unrepaired'&&!confirm('ဖုန်းကို မပြင်ဘဲ Customer ထံ ပြန်အပ်မည်။ ဆက်လုပ်မလား?'))return;
- const token=session,ref=doc(records,r.id),activityRef=doc(records),legacyCreatedRef=doc(records);
- setBusy(true);$('notice').textContent='';
- try{
-  await runTransaction(db,async tx=>{
-   const snap=await tx.get(ref);
-   if(!snap.exists())throw Error('ဖုန်းမှတ်တမ်း မရှိတော့ပါ။');
-   const before=snap.data();
-   if(before.kind!=='repair'||before.voided||before.deletedAt||before.revision!==r.revision)throw Error('မှတ်တမ်း ပြောင်းလဲပြီးဖြစ်ပါသည်။ ပြန်ဖွင့်ပြီး စစ်ဆေးပါ။');
-   const oldStatus=repairStatusValue(before);
-   if(oldStatus===nextStatus&&(before.repairStatusNote||'')===note)throw Error('ဒီအခြေအနေကို အရင်ကတည်းက သတ်မှတ်ထားပြီးပါပြီ။');
-   if(!before.historyInitialized){
-    tx.set(legacyCreatedRef,makeActivity('received',r.id,'repair',before.date,snapshotOf(before),{eventAt:before.createdAt||null,eventDate:before.date||'',legacyBackfill:true,summary:'V1.2 ရှိပြီးသား ဖုန်းလက်ခံမှတ်တမ်း'}));
-   }
-   const after={...before,repairStatus:nextStatus,repairStatusNote:note};
-   tx.update(ref,{repairStatus:nextStatus,repairStatusNote:note,statusUpdatedAt:serverTimestamp(),statusUpdatedBy:auth.currentUser?.uid||'',historyInitialized:true,revision:(before.revision??0)+1,updatedAt:serverTimestamp()});
-   tx.set(activityRef,makeActivity('status_changed',r.id,'repair',before.date,snapshotOf(after),{beforeStatus:oldStatus,afterStatus:nextStatus,statusNote:note,summary:`အခြေအနေ ပြောင်းလဲခဲ့သည်: ${repairStatusLabel(oldStatus)} → ${repairStatusLabel(nextStatus)}`}));
-  });
-  if(token===session)$('notice').textContent='✓ ပြင်ဆင်မှုအခြေအနေ သိမ်းပြီးပါပြီ။ All History ထဲမှာလည်း မှတ်တမ်းကျန်ပါမယ်။';
- }catch(err){if(token===session)$('notice').textContent='အခြေအနေ ပြောင်း၍မရပါ — '+err.message;}
- finally{if(token===session)setBusy(false);}
-}
-
-async function voidRecord(r){if(!synced||busy||!confirm('ဒီမှတ်တမ်းကို ပယ်ဖျက်မှာ သေချာပါသလား။ All History ထဲမှာ မူရင်းမှတ်တမ်းနဲ့ ပယ်ဖျက်မှု မှတ်တမ်း နှစ်ခုစလုံး ကျန်ရှိပါမယ်။'))return;const token=session,ref=doc(records,r.id),activityRef=doc(records),legacyCreatedRef=doc(records);setBusy(true);try{await runTransaction(db,async tx=>{const snap=await tx.get(ref);if(!snap.exists()||snap.data().voided||snap.data().deletedAt||snap.data().revision!==r.revision)throw Error('မှတ်တမ်း ပြောင်းလဲပြီးဖြစ်ပါသည် သို့မဟုတ် ဖျက်ပုံးထဲ ရောက်နေပါသည်။ ပြန်ဖွင့်ပြီး စစ်ဆေးပါ။');const before=snap.data();if(!before.historyInitialized){tx.set(legacyCreatedRef,makeActivity(r.kind==='repair'?'received':'sold',r.id,r.kind,before.date,snapshotOf(before),{eventAt:before.createdAt||serverTimestamp(),eventDate:before.date||today(),legacyBackfill:true,summary:'V1.2 မူလမှတ်တမ်း'}));}tx.update(ref,{voided:true,historyInitialized:true,revision:r.revision+1,updatedAt:serverTimestamp()});tx.set(activityRef,makeActivity('cancelled',r.id,r.kind,before.date,snapshotOf(before),{summary:r.kind==='repair'?'ဖုန်းလက်ခံမှတ်တမ်း ပယ်ဖျက်ခဲ့သည်':'အရောင်းမှတ်တမ်း ပယ်ဖျက်ခဲ့သည်'}));});if(token===session)$('notice').textContent='✓ ပယ်ဖျက်ပြီးပါပြီ။ All History ထဲမှာ မှတ်တမ်းကျန်ရှိပါမယ်။';}catch(err){if(token===session)$('notice').textContent='ပယ်ဖျက်၍မရပါ — '+err.message;}finally{if(token===session)setBusy(false);}}
-
-function legacyCancellation(r){
- const known=!r.historyInitialized&&!!r.updatedAt;
- return {kind:'activity',action:'cancelled',targetId:r.id,targetKind:r.kind,date:r.date||'',eventDate:known?localDate(r.updatedAt):'',eventAt:known?r.updatedAt:null,snapshot:snapshotOf(r),legacyBackfill:true,legacy:true,summary:known?'V1.2 ရှိပြီးသား ပယ်ဖျက်မှု':'အရင် Version တွင် ပယ်ဖျက်ထားသည်။ ပယ်ဖျက်ချိန် အတိအကျ မသိပါ။'};
-}
-function localDate(t){const d=new Date(timeMs(t));return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;}
-function undoCancelButton(r){const b=document.createElement('button');b.type='button';b.textContent='↶ ပယ်ဖျက်မှု ပြန်ယူမယ်';b.disabled=!synced||busy;b.onclick=()=>undoCancel(r);return b;}
-async function undoCancel(r){
- if(!synced||busy||!r?.voided||r.deletedAt||auth.currentUser?.uid!==owner)return;
- if(!confirm('ပယ်ဖျက်ထားသော မှတ်တမ်းကို ပြန်အသက်သွင်းမည်။ မူရင်းပယ်ဖျက်မှုနှင့် ပြန်ယူမှု History ထဲတွင် ကျန်ပါမည်။ ဆက်လုပ်မလား?'))return;
- const token=session,ref=doc(records,r.id),activityRef=doc(records),legacyCreatedRef=doc(records),legacyCancelledRef=doc(records);
- const hasCancel=list.some(e=>e.kind==='activity'&&e.targetId===r.id&&e.action==='cancelled');
- setBusy(true);
- try{
-  await runTransaction(db,async tx=>{
-   const snap=await tx.get(ref);
-   if(!snap.exists())throw Error('မှတ်တမ်း မရှိတော့ပါ။');
-   const before=snap.data();
-   if(before.kind!==r.kind||!['repair','sale'].includes(before.kind)||!before.voided||before.deletedAt||before.revision!==r.revision)throw Error('မှတ်တမ်း ပြောင်းလဲပြီးဖြစ်ပါသည်။ ပြန်ဖွင့်ပြီး စစ်ဆေးပါ။');
-   if(!before.historyInitialized)tx.set(legacyCreatedRef,makeActivity(before.kind==='repair'?'received':'sold',r.id,before.kind,before.date,snapshotOf(before),{eventAt:before.createdAt||null,eventDate:before.date||'',legacyBackfill:true,summary:'V1.2 မူလမှတ်တမ်း'}));
-   if(!hasCancel){const legacy=legacyCancellation({...before,id:r.id});tx.set(legacyCancelledRef,{...legacy,actorUid:'',legacyBackfill:true});}
-   tx.update(ref,{voided:false,historyInitialized:true,revision:(before.revision??0)+1,updatedAt:serverTimestamp()});
-   tx.set(activityRef,makeActivity('undo_cancelled',r.id,before.kind,before.date,snapshotOf(before),{summary:'ပယ်ဖျက်ထားသော မှတ်တမ်းကို ပြန်အသက်သွင်းခဲ့သည်',beforeVoided:true,afterVoided:false}));
-  });
-  if(token===session)$('notice').textContent='✓ ပယ်ဖျက်မှု ပြန်ယူပြီးပါပြီ။ All History ထဲတွင် မှတ်တမ်းကျန်ပါမည်။';
- }catch(err){if(token===session)$('notice').textContent='ပယ်ဖျက်မှု ပြန်ယူ၍မရပါ — '+err.message;}
- finally{if(token===session)setBusy(false);}
-}
-
-async function moveToTrash(r){
- if(!synced||busy||!r||r.deletedAt)return;
- if(!confirm('ဒီမှတ်တမ်းကို Recycle Bin (ဖျက်ပုံး) ထဲ ရွှေ့မှာ သေချာပါသလား။ နောက်မှ Restore ပြန်လုပ်နိုင်ပါတယ်။'))return;
- const token=session,ref=doc(records,r.id),activityRef=doc(records),legacyCreatedRef=doc(records);
- setBusy(true);
- try{
-  await runTransaction(db,async tx=>{
-   const snap=await tx.get(ref);
-   if(!snap.exists()||snap.data().deletedAt||snap.data().revision!==r.revision)throw Error('မှတ်တမ်း ပြောင်းလဲပြီးဖြစ်ပါသည်။ ပြန်ဖွင့်ပြီး စစ်ဆေးပါ။');
-   const before=snap.data();
-   if(!before.historyInitialized){tx.set(legacyCreatedRef,makeActivity(r.kind==='repair'?'received':'sold',r.id,r.kind,before.date,snapshotOf(before),{eventAt:before.createdAt||serverTimestamp(),eventDate:before.date||today(),legacyBackfill:true,summary:'V1.2 မူလမှတ်တမ်း'}));}
-   tx.update(ref,{deletedAt:serverTimestamp(),deletedBy:auth.currentUser?.uid||'',deletedReason:'Owner moved to Recycle Bin',historyInitialized:true,revision:r.revision+1,updatedAt:serverTimestamp()});
-   tx.set(activityRef,makeActivity('moved_to_trash',r.id,r.kind,before.date,snapshotOf(before),{summary:'မှတ်တမ်းကို Recycle Bin ထဲ ရွှေ့ခဲ့သည်'}));
-  });
-  if(token===session)$('notice').textContent='✓ Recycle Bin ထဲ ရွှေ့ပြီးပါပြီ။ လိုအပ်ပါက Restore ပြန်လုပ်နိုင်ပါတယ်။';
- }catch(err){if(token===session)$('notice').textContent='ဖျက်ပုံးထဲ ရွှေ့၍မရပါ — '+err.message;}
- finally{if(token===session)setBusy(false);}
-}
-
-function openRecycleBin(){
- $('home').hidden=true;$('editor').hidden=true;$('historyPage').hidden=true;$('receivedPage').hidden=true;$('deletedPage').hidden=true;$('salesPage').hidden=true;$('recyclePage').hidden=false;
- $('recycleSearch').value='';renderRecycleBin();
-}
-
-function renderRecycleBin(){
- const host=$('recycleRecords');if(!host||$('recyclePage').hidden)return;
- host.replaceChildren();
- const q=$('recycleSearch').value.trim().normalize('NFC').toLowerCase();
- const found=trashedRecordList().filter(r=>!q||matches(r,q)||snapshotText(snapshotOf(r)).normalize('NFC').toLowerCase().includes(q)).sort((a,b)=>timeMs(b.deletedAt)-timeMs(a.deletedAt));
- $('recycleSummary').textContent=`ဖျက်ပုံးထဲတွင် ${found.length} ခု ရှိသည်`;
- if(!found.length){const empty=document.createElement('p');empty.className='history-empty';empty.textContent='ဖျက်ပုံးထဲတွင် မှတ်တမ်းမရှိပါ။';host.append(empty);return;}
- for(const r of found){
-  const box=document.createElement('article');box.className='recycle-entry';
-  const head=document.createElement('div');head.className='history-head';
-  const title=document.createElement('strong');title.textContent=(r.kind==='repair'?'📱 ဖုန်းလက်ခံ · '+(r.model||'ဖုန်း'):'🛒 အရောင်း · '+(r.item||'ပစ္စည်း'));
-  const badge=document.createElement('span');badge.className='history-badge';badge.textContent='ဖျက်ပုံးထဲ';head.append(title,badge);box.append(head);
-  const detail=document.createElement('pre');detail.textContent=snapshotText(snapshotOf(r));detail.className='recycle-details';box.append(detail);
-  const meta=document.createElement('div');meta.className='history-meta';meta.textContent='ဖျက်ပုံးထဲ ရွှေ့သည့်အချိန်: '+(timeLabel(r.deletedAt)||r.date||'');box.append(meta);
-  const actions=document.createElement('div');actions.className='recycle-actions';
-  const restore=document.createElement('button');restore.textContent='↶ Restore ပြန်ယူမယ်';if(r.voided){const hint=document.createElement('p');hint.className='history-meta';hint.textContent='ပယ်ဖျက်ထားသော မှတ်တမ်း — ဖျက်ပုံးမှ ပြန်ယူပြီးမှ ပယ်ဖျက်မှုကို သီးခြား ပြန်ယူနိုင်ပါသည်။';box.append(hint);}restore.disabled=!synced||busy;restore.onclick=()=>restoreRecord(r);
-  const permanent=document.createElement('button');permanent.textContent='အပြီးတိုင်ဖျက်မယ်';permanent.className='danger';permanent.disabled=!synced||busy;permanent.onclick=()=>permanentlyDelete(r);
-  actions.append(restore,permanent);box.append(actions);host.append(box);
- }
-}
-
-function openReceived(){
- $('home').hidden=true;$('editor').hidden=true;$('historyPage').hidden=true;$('recyclePage').hidden=true;$('deletedPage').hidden=true;$('salesPage').hidden=true;$('receivedPage').hidden=false;
- $('receivedSearch').value='';renderReceived();
-}
-function renderReceived(){
- const host=$('receivedRecords');if(!host||$('receivedPage').hidden)return;
- host.replaceChildren();
- const q=$('receivedSearch').value.trim().normalize('NFC').toLowerCase();
- const found=activeRepairList().filter(r=>!q||matches(r,q)||snapshotText(snapshotOf(r)).normalize('NFC').toLowerCase().includes(q)).sort((a,b)=>String(b.date).localeCompare(String(a.date))||timeMs(b.createdAt)-timeMs(a.createdAt));
- $('receivedSummary').textContent=`လက်ရှိ ဆိုင်ထဲရှိ ဖုန်း ${found.length} လုံး · ပြင်ပြီး/ပြန်အပ်ပြီးသော ဖုန်းများ မပါဝင်ပါ`;
- if(!found.length){const empty=document.createElement('p');empty.className='history-empty';empty.textContent='လက်ခံထားသော ဖုန်းမှတ်တမ်း မရှိပါ။';host.append(empty);return;}
- for(const r of found){
-  const box=document.createElement('article');box.className='view-entry';
-  const head=document.createElement('div');head.className='history-head';
-  const title=document.createElement('strong');title.textContent='📱 '+(r.model||'ဖုန်း');
-  const badge=document.createElement('span');badge.className='history-badge';badge.textContent='ဆိုင်ထဲရှိ';head.append(title,badge);box.append(head);
-  const detail=document.createElement('p');detail.textContent=[r.name?'Customer: '+r.name:'',r.phone?'Phone: '+r.phone:'','ရက်စွဲ: '+(r.date||'-'),r.issue?'Error: '+r.issue:'',r.note?'မှတ်ချက်: '+r.note:''].filter(Boolean).join('\n');box.append(detail);box.append(makeRepairStatusControls(r));
-  const actions=document.createElement('div');actions.className='view-actions';
-  const edit=document.createElement('button');edit.textContent='ပြင်မယ်';edit.disabled=!synced||busy;edit.onclick=()=>openForm('repair',r);
-  const cancel=document.createElement('button');cancel.textContent='ပယ်ဖျက်မယ်';cancel.className='danger';cancel.disabled=!synced||busy;cancel.onclick=()=>voidRecord(r);
-  const trash=document.createElement('button');trash.textContent='ဖျက်ပုံးထဲထည့်';trash.className='danger';trash.disabled=!synced||busy;trash.onclick=()=>moveToTrash(r);
-  actions.append(edit,cancel,trash);box.append(actions);host.append(box);
- }
-}
-function openDeleted(){
- $('home').hidden=true;$('editor').hidden=true;$('historyPage').hidden=true;$('recyclePage').hidden=true;$('receivedPage').hidden=true;$('salesPage').hidden=true;$('deletedPage').hidden=false;
- $('deletedSearch').value='';renderDeleted();
-}
-function renderDeleted(){
- const host=$('deletedRecords');if(!host||$('deletedPage').hidden)return;
- host.replaceChildren();
- const q=$('deletedSearch').value.trim().normalize('NFC').toLowerCase();
- const found=permanentDeleteEntries().filter(e=>!q||searchMatchesText([e.targetId,e.targetKind,e.date,e.eventDate,e.summary].join(' '),q)).sort((a,b)=>timeMs(b.eventAt)-timeMs(a.eventAt));
- $('deletedSummary').textContent=`အပြီးတိုင်ဖျက်ထားသော Audit Log ${found.length} ခု`;
- if(!found.length){const empty=document.createElement('p');empty.className='history-empty';empty.textContent='အပြီးတိုင်ဖျက်ထားသော မှတ်တမ်း မရှိပါ။';host.append(empty);return;}
- for(const e of found){
-  const box=document.createElement('article');box.className='audit-entry';
-  const head=document.createElement('div');head.className='history-head';
-  const title=document.createElement('strong');title.textContent=e.targetKind==='repair'?'⛔ ဖုန်းလက်ခံမှတ်တမ်း အပြီးဖျက်ခဲ့သည်':'⛔ အရောင်းမှတ်တမ်း အပြီးဖျက်ခဲ့သည်';
-  const badge=document.createElement('span');badge.className='history-badge';badge.textContent='ပြန်ယူမရပါ';head.append(title,badge);box.append(head);
-  const id=document.createElement('div');id.className='audit-id';id.textContent='Record ID: '+(e.targetId||'-');box.append(id);
-  const meta=document.createElement('div');meta.className='history-meta';meta.textContent='ဖျက်ခဲ့သည့်အချိန်: '+(e.eventDate||e.date||'ရက်စွဲမသိ')+(timeLabel(e.eventAt)?' · '+timeLabel(e.eventAt):'');box.append(meta);
-  const summary=document.createElement('p');summary.className='history-meta';summary.textContent=e.summary||'မူရင်းအချက်အလက်ကို အပြီးဖယ်ရှားထားသည်။';box.append(summary);
-  host.append(box);
- }
-}
-
-async function restoreRecord(r){
- if(!synced||busy||!r?.deletedAt)return;
- if(!confirm('ဒီမှတ်တမ်းကို Recycle Bin ထဲမှ ပြန်ယူမှာ သေချာပါသလား။'))return;
- const token=session,ref=doc(records,r.id),activityRef=doc(records);setBusy(true);
- try{
-  await runTransaction(db,async tx=>{
-   const snap=await tx.get(ref);
-   if(!snap.exists()||!snap.data().deletedAt||snap.data().revision!==r.revision)throw Error('မှတ်တမ်း ပြောင်းလဲပြီးဖြစ်ပါသည်။ ပြန်ဖွင့်ပြီး စစ်ဆေးပါ။');
-   const before=snap.data();
-   tx.update(ref,{deletedAt:null,deletedBy:null,deletedReason:null,revision:r.revision+1,updatedAt:serverTimestamp()});
-   tx.set(activityRef,makeActivity('restored',r.id,r.kind,before.date,snapshotOf(before),{summary:'Recycle Bin ထဲမှ မှတ်တမ်းကို Restore ပြန်လုပ်ခဲ့သည်'}));
-  });
-  if(token===session)$('notice').textContent='✓ Restore ပြန်လုပ်ပြီးပါပြီ။';
- }catch(err){if(token===session)$('notice').textContent='Restore မအောင်မြင်ပါ — '+err.message;}
- finally{if(token===session)setBusy(false);}
-}
-
-async function permanentlyDelete(r){
- if(!synced||busy||!r?.deletedAt)return;
- if(auth.currentUser?.uid!==owner){$('notice').textContent='Owner အကောင့်သာ အပြီးဖျက်နိုင်ပါသည်။';return;}
- if(!confirm('သတိပြုပါ။ ဒီမှတ်တမ်းကို အပြီးတိုင်ဖျက်ပါမည်။ မူရင်းအချက်အလက်ကို Restore ပြန်မလုပ်နိုင်တော့ပါ။ ဆက်လုပ်မလား?'))return;
- const typed=prompt('အပြီးဖျက်ရန် DELETE ဟု အတိအကျ ရိုက်ထည့်ပါ။');
- if(typed!=='DELETE'){$('notice').textContent='အပြီးဖျက်ခြင်းကို ပယ်ဖျက်လိုက်ပါပြီ။';return;}
- const token=session,ref=doc(records,r.id),auditRef=doc(records);
- const related=list.filter(x=>x.kind==='activity'&&x.targetId===r.id).map(x=>doc(records,x.id));
- if(related.length>450){$('notice').textContent='ဒီမှတ်တမ်းမှာ History အလွန်များနေသောကြောင့် တစ်ကြိမ်တည်း အပြီးမဖျက်နိုင်ပါ။ Support လိုအပ်ပါသည်။';return;}
- setBusy(true);
- try{
-  await runTransaction(db,async tx=>{
-   const snap=await tx.get(ref);
-   if(!snap.exists()||!snap.data().deletedAt||snap.data().revision!==r.revision)throw Error('မှတ်တမ်း ပြောင်းလဲပြီးဖြစ်ပါသည်။ Recycle Bin ကို Refresh လုပ်ပါ။');
-   const before=snap.data();
-   const auditSnaps=await Promise.all(related.map(a=>tx.get(a)));
-   for(let i=0;i<auditSnaps.length;i++){
-    const a=auditSnaps[i];if(!a.exists())continue;
-    const d=a.data();
-    tx.update(related[i],{snapshot:null,before:null,after:null,reason:null,redacted:true,summary:(d.action||'လုပ်ဆောင်မှု')+' — မူရင်းမှတ်တမ်းကို အပြီးဖျက်ထားသည်'});
-   }
-   tx.delete(ref);
-   tx.set(auditRef,makeActivity('permanently_deleted',r.id,r.kind,before.date,null,{redacted:true,summary:'မှတ်တမ်းကို Owner က အပြီးတိုင်ဖျက်ခဲ့သည်။ မူရင်းအသေးစိတ်ကို ဖယ်ရှားထားသည်။'}));
-  });
-  if(token===session)$('notice').textContent='✓ အပြီးတိုင်ဖျက်ပြီးပါပြီ။ Audit Log ကိုတော့ ထိန်းသိမ်းထားပါတယ်။';
- }catch(err){if(token===session)$('notice').textContent='အပြီးတိုင်ဖျက်၍မရပါ — '+err.message+' (Firestore Rules က delete ခွင့်ပြုထားရန် လိုအပ်နိုင်ပါသည်။)';}
- finally{if(token===session)setBusy(false);}
-}
-
-function timeMs(value){if(value?.toDate)return value.toDate().getTime();if(typeof value?.seconds==='number')return value.seconds*1000;if(value instanceof Date)return value.getTime();if(typeof value==='string')return Date.parse(value)||0;return 0;}
-function timeLabel(value){const ms=timeMs(value);return ms?new Date(ms).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'}):'';}
-function historyEntries(){const events=list.filter(r=>r.kind==='activity');const createdIds=new Set(events.filter(e=>e.action==='received'||e.action==='sold').map(e=>e.targetId));const cancelledIds=new Set(events.filter(e=>e.action==='cancelled').map(e=>e.targetId));const out=events.map(e=>({...e,legacy:!!e.legacyBackfill}));for(const r of recordList()){if(!createdIds.has(r.id)){out.push({kind:'activity',action:r.kind==='repair'?'received':'sold',targetId:r.id,targetKind:r.kind,date:r.date,eventDate:r.date,eventAt:r.createdAt||null,snapshot:snapshotOf(r),legacy:true,voided:!!r.voided,summary:'V1.2 ရှိပြီးသားမှတ်တမ်း'});}if(r.voided&&!cancelledIds.has(r.id))out.push(legacyCancellation(r));}return out.sort((a,b)=>timeMs(b.eventAt)-timeMs(a.eventAt)||String(b.eventDate||b.date).localeCompare(String(a.eventDate||a.date)));}
-const actionInfo={received:{icon:'📱',title:'ဖုန်းလက်ခံ'},sold:{icon:'🛒',title:'အရောင်းမှတ်တမ်း'},edited:{icon:'✏️',title:'မှတ်တမ်းပြင်ဆင်'},cancelled:{icon:'↩️',title:'မှတ်တမ်းပယ်ဖျက်'},undo_cancelled:{icon:'↶',title:'ပယ်ဖျက်မှု ပြန်ယူ'},moved_to_trash:{icon:'🗑️',title:'Recycle Bin ထဲရွှေ့'},restored:{icon:'↶',title:'Recycle Bin မှ ပြန်ယူ'},permanently_deleted:{icon:'⛔',title:'အပြီးတိုင်ဖျက်'},status_changed:{icon:'🔧',title:'ပြင်ဆင်မှုအခြေအနေ ပြောင်းလဲ'},payment_received:{icon:'💵',title:'ငွေလက်ခံ'}};
-function snapshotText(s){if(!s)return '';if(s.kind==='repair')return [`Customer: ${s.name||'-'}`,`Phone: ${s.phone||'-'}`,`Model: ${s.model||'-'}`,`Error: ${s.issue||'-'}`,`အခြေအနေ: ${repairStatusLabel(s.repairStatus||'received')}`,s.repairStatusNote?`အခြေအနေမှတ်ချက်: ${s.repairStatusNote}`:'',s.note?`မှတ်ချက်: ${s.note}`:''].filter(Boolean).join('\n');return saleDetailsText(s);}
-
-function entrySearchText(e){const linked=recordList().find(r=>r.id===e.targetId);const linkedSnapshot=linked?snapshotOf(linked):null;return [e.action,e.targetKind,e.targetId,e.date,e.eventDate,e.summary,e.reason,e.beforeStatus,e.afterStatus,e.statusNote,snapshotText(e.snapshot),snapshotText(e.before),snapshotText(e.after),snapshotText(linkedSnapshot),JSON.stringify(e.snapshot||{}),JSON.stringify(e.before||{}),JSON.stringify(e.after||{}),JSON.stringify(linkedSnapshot||{})].filter(Boolean).join(' ');}
-function entryPhone(e){const linked=recordList().find(r=>r.id===e.targetId);return [e.snapshot?.phone,e.after?.phone,e.before?.phone,linked?.phone].filter(Boolean).join(' ');}
-function renderHistory(){
- const host=$('historyRecords');if(!host||$('historyPage').hidden)return;host.replaceChildren();
- const all=historyEntries();
- const repairs=all.filter(e=>e.action==='received').length,sales=all.filter(e=>e.action==='sold').length,changes=all.filter(e=>['edited','cancelled','undo_cancelled','moved_to_trash','restored','permanently_deleted','status_changed'].includes(e.action)).length;
- const q=normalizeSearch($('historySearch').value),type=$('historyType').value,from=$('historyFrom').value,to=$('historyTo').value;
- const found=all.filter(e=>{
-  if(type==='repair'&&e.targetKind!=='repair')return false;if(type==='sale'&&e.targetKind!=='sale')return false;
-  if(type==='edited'&&e.action!=='edited')return false;if(type==='cancelled'&&e.action!=='cancelled')return false;
-  if(type==='undo_cancelled'&&e.action!=='undo_cancelled')return false;if(type==='trash'&&e.action!=='moved_to_trash')return false;
-  if(type==='restored'&&e.action!=='restored')return false;if(type==='deleted'&&e.action!=='permanently_deleted')return false;
-  if(type==='status_changed'&&e.action!=='status_changed')return false;
-  const d=e.eventDate||(e.legacy&&e.action==='cancelled'?'':e.date)||'';
-  if((from||to)&&!d)return false;if(from&&d<from)return false;if(to&&d>to)return false;
-  if(q&&!searchMatchesText(entrySearchText(e),q,entryPhone(e)))return false;return true;
- });
- $('historySummary').textContent=`စုစုပေါင်း ${all.length} ခု · ဖုန်းလက်ခံ ${repairs} · အရောင်း ${sales} · ပြင်/ပယ် ${changes} · ယခုတွေ့ရှိ ${found.length} ခု`;
- if(!found.length){const empty=document.createElement('p');empty.className='history-empty';empty.textContent='မှတ်တမ်း မတွေ့ပါ။ Search စာလုံး၊ မှတ်တမ်းအမျိုးအစား သို့မဟုတ် ရက်စွဲ Filter ကို ပြန်စစ်ပါ။';host.append(empty);return;}
- const current=new Map(activeRecordList().map(r=>[r.id,r]));const offered=new Set();let lastGroup=null;
- for(const e of found){
-  const groupDate=e.eventDate||(e.legacy&&e.action==='cancelled'?'':e.date)||'ရက်စွဲမသိ';
-  if(groupDate!==lastGroup){const heading=document.createElement('div');heading.className='history-day-heading';heading.textContent=groupDate==='ရက်စွဲမသိ'?groupDate:'📅 '+groupDate;host.append(heading);lastGroup=groupDate;}
-  const box=document.createElement('article');box.className='history-entry';const head=document.createElement('div');head.className='history-head';const left=document.createElement('div');
-  const info=actionInfo[e.action]||{icon:'•',title:e.action||'လုပ်ဆောင်မှု'};const title=document.createElement('div');title.className='history-title';title.textContent=info.icon+'  '+info.title;left.append(title);
-  const snap=e.snapshot||e.after||e.before||{};const subject=document.createElement('div');subject.className='history-meta';subject.textContent=e.targetKind==='repair'?`${snap.model||'ဖုန်း'}${snap.name?' · '+snap.name:''}`:`${snap.item||'ပစ္စည်းရောင်း'}${snap.name?' · '+snap.name:''}`;left.append(subject);
-  const badge=document.createElement('span');badge.className='history-badge';badge.textContent=e.action==='cancelled'?'ပယ်ဖျက်':e.action==='undo_cancelled'?'ပြန်ယူ':e.action==='status_changed'?'အခြေအနေပြောင်း':e.targetKind==='repair'?'ဖုန်းလက်ခံ':'အရောင်း';head.append(left,badge);box.append(head);
-  const meta=document.createElement('div');meta.className='history-meta';meta.textContent=`${e.eventDate||(e.legacy&&e.action==='cancelled'?'ပယ်ဖျက်ရက် မသိပါ':e.date)||''}${timeLabel(e.eventAt)?' · '+timeLabel(e.eventAt):''}${e.date&&e.eventDate&&e.date!==e.eventDate?' · စာရင်းရက်စွဲ '+e.date:''}`;box.append(meta);
-  if(e.summary){const summary=document.createElement('div');summary.className='history-meta';summary.textContent=e.summary;box.append(summary);}
-  if(e.voided){const cancelled=document.createElement('div');cancelled.className='history-meta danger';cancelled.textContent='ပယ်ဖျက်ထားသော မှတ်တမ်း';box.append(cancelled);}
-  if(e.redacted){const red=document.createElement('div');red.className='history-meta danger';red.textContent='အပြီးဖျက်မှုကြောင့် ကိုယ်ရေးအချက်အလက်အသေးစိတ်ကို ဖယ်ရှားထားသည်။';box.append(red);}else{
-   const details=document.createElement('details');details.className='history-details';const sum=document.createElement('summary');sum.textContent=e.action==='edited'?'ပြင်ဆင်မှု အသေးစိတ်ကြည့်ရန်':'အသေးစိတ်ကြည့်ရန်';details.append(sum);const pre=document.createElement('pre');
-   if(e.action==='edited'&&e.before&&e.after)pre.textContent='မပြင်မီ:\n'+snapshotText(e.before)+'\n\nပြင်ပြီးနောက်:\n'+snapshotText(e.after);
-   else if(e.action==='status_changed')pre.textContent='မပြောင်းမီ: '+repairStatusLabel(e.beforeStatus)+'\nပြောင်းပြီး: '+repairStatusLabel(e.afterStatus)+(e.statusNote?'\nမှတ်ချက်: '+e.statusNote:'')+'\n\n'+(snapshotText(snap)||'');
-   else pre.textContent=snapshotText(snap)||'အသေးစိတ် မရှိပါ။';details.append(pre);box.append(details);
-  }
-  const r=current.get(e.targetId);if(e.action==='cancelled'&&!e.redacted&&r?.voided&&!offered.has(r.id)){offered.add(r.id);const actions=document.createElement('div');actions.className='recycle-actions';actions.append(undoCancelButton(r));box.append(actions);}
-  host.append(box);
- }
-}
-
-function openSalesHistory(){
- $('home').hidden=true;$('editor').hidden=true;$('historyPage').hidden=true;$('recyclePage').hidden=true;$('receivedPage').hidden=true;$('deletedPage').hidden=true;$('salesPage').hidden=false;
- $('salesSearch').value='';$('salesFrom').value='';$('salesTo').value='';renderSalesHistory();
-}
-function renderSalesHistory(){
- const host=$('salesRecords');if(!host||$('salesPage').hidden)return;host.replaceChildren();
- const all=activeSaleList();
- const q=normalizeSearch($('salesSearch').value),from=$('salesFrom').value,to=$('salesTo').value;
- const found=all.filter(r=>{
-  const d=r.date||'';
-  if((from||to)&&!d)return false;if(from&&d<from)return false;if(to&&d>to)return false;
-  if(q&&!searchMatchesText([r.id,r.name,r.phone,r.date,r.item,r.note,saleDetailsText(r),JSON.stringify(r.items||[])].filter(Boolean).join(' '),q))return false;
-  return true;
- }).sort((a,b)=>String(b.date).localeCompare(String(a.date))||timeMs(b.createdAt)-timeMs(a.createdAt));
- const revenue=all.filter(r=>!r.voided).reduce((sum,r)=>sum+saleTotalOf(r),0);
- const cancelled=all.filter(r=>r.voided).length;
- $('salesSummary').textContent=`မှတ်တမ်း ${all.length} ခု · ရောင်းရငွေ ${fmt(revenue)} Ks · ပယ်ဖျက် ${cancelled} ခု · ယခုတွေ့ရှိ ${found.length} ခု`;
- if(!found.length){const empty=document.createElement('p');empty.className='history-empty';empty.textContent='အရောင်းမှတ်တမ်း မတွေ့ပါ။ Search သို့မဟုတ် ရက်စွဲ Filter ကို ပြန်စစ်ပါ။';host.append(empty);return;}
- let lastDate=null;
- for(const r of found){
-  if(r.date!==lastDate){const day=document.createElement('div');day.className='history-day-heading';day.textContent='📅 '+(r.date||'ရက်စွဲမသိ');host.append(day);lastDate=r.date;}
-  const box=document.createElement('article');box.className='view-entry';
-  const head=document.createElement('div');head.className='history-head';
-  const title=document.createElement('strong');const items=saleItemsOf(r).filter(x=>x.item);
-  title.textContent='🛒 '+(items.length>1?`အရောင်းဘောင်ချာ · ပစ္စည်း ${items.length} မျိုး`:'အရောင်း · '+(items[0]?.item||'ပစ္စည်း'));
-  const badge=document.createElement('span');badge.className='history-badge';badge.textContent=r.voided?'ပယ်ဖျက်ပြီး':'ရောင်းပြီး';
-  head.append(title,badge);box.append(head);
-  const detail=document.createElement('pre');detail.className='sale-invoice-details';detail.textContent=saleDetailsText(r);box.append(detail);
-  const meta=document.createElement('div');meta.className='history-meta';meta.textContent='ဘောင်ချာ ID: '+r.id;box.append(meta);
-  if(r.voided){const cancelled=document.createElement('div');cancelled.className='history-meta danger';cancelled.textContent='ဒီအရောင်းမှတ်တမ်းကို ပယ်ဖျက်ထားသည်။';box.append(cancelled);}
-  const actions=document.createElement('div');actions.className='view-actions';
-  if(!r.voided){
-   const edit=document.createElement('button');edit.textContent='ပြင်မယ်';edit.disabled=!synced||busy;edit.onclick=()=>openForm('sale',r);
-   const cancel=document.createElement('button');cancel.textContent='ပယ်ဖျက်မယ်';cancel.className='danger';cancel.disabled=!synced||busy;cancel.onclick=()=>voidRecord(r);
-   actions.append(edit,cancel);
-  }else actions.append(undoCancelButton(r));
-  const trash=document.createElement('button');trash.textContent='ဖျက်ပုံးထဲထည့်';trash.className='danger';trash.disabled=!synced||busy;trash.onclick=()=>moveToTrash(r);
-  actions.append(trash);box.append(actions);host.append(box);
- }
-}
-
-
-function normalizeCustomerPhone(value){
- return asciiDigits(value||'').replace(/[^\d]/g,'');
-}
-function customerKey(record){
- const phone=normalizeCustomerPhone(record.phone);
- if(phone.length>=7)return 'phone:'+phone;
- const name=normalizeSearch(record.name||'');
- return name?'name:'+name:'record:'+record.id;
-}
-function collectCustomers(){
- const map=new Map();
- for(const r of activeRecordList()){
-  if(r.kind!=='repair'&&r.kind!=='sale')continue;
-  const key=customerKey(r);
-  if(!map.has(key))map.set(key,{key,name:r.name||'အမည်မသိ',phone:r.phone||'',records:[],repairCount:0,saleCount:0,total:0,lastDate:r.date||''});
-  const c=map.get(key);
-  if(!c.name&&r.name)c.name=r.name;
-  if(!c.phone&&r.phone)c.phone=r.phone;
-  c.records.push(r);
-  if(r.kind==='repair')c.repairCount++;
-  if(r.kind==='sale'){c.saleCount++;if(!r.voided)c.total+=saleTotalOf(r);}
-  if(String(r.date||'')>String(c.lastDate||''))c.lastDate=r.date||'';
- }
- return [...map.values()].sort((a,b)=>String(b.lastDate).localeCompare(String(a.lastDate))||String(a.name).localeCompare(String(b.name)));
-}
-function openCustomers(){
- $('home').hidden=true;$('editor').hidden=true;$('historyPage').hidden=true;$('recyclePage').hidden=true;$('receivedPage').hidden=true;$('deletedPage').hidden=true;$('salesPage').hidden=true;$('customerProfilePage').hidden=true;$('customerPage').hidden=false;
- $('customerSearch').value='';renderCustomers();
-}
-function renderCustomers(){
- const host=$('customerRecords');if(!host||$('customerPage').hidden)return;host.replaceChildren();
- const all=collectCustomers(),q=normalizeSearch($('customerSearch').value);
- const found=all.filter(c=>!q||searchMatchesText([c.name,c.phone,...c.records.map(r=>[r.model,r.issue,r.item,r.note].join(' ')).join(' ')].join(' '),q,c.phone));
- $('customerSummary').textContent=`Customer ${all.length} ဦး · ယခုတွေ့ရှိ ${found.length} ဦး`;
- $('customerCount').textContent=String(all.length);
- if(!found.length){const p=document.createElement('p');p.className='history-empty';p.textContent='Customer မတွေ့ပါ။';host.append(p);return;}
- for(const c of found){
-  const box=document.createElement('article');box.className='view-entry';
-  const name=document.createElement('strong');name.textContent=c.name||'အမည်မသိ';
-  const phone=document.createElement('p');phone.className='history-meta';phone.textContent=c.phone?'📞 '+c.phone:'ဖုန်းနံပါတ် မရှိသေးပါ';
-  const stats=document.createElement('p');stats.className='history-meta';stats.textContent=`Repair ${c.repairCount} ကြိမ် · Sales ${c.saleCount} ဘောင်ချာ · အရောင်းစုစုပေါင်း ${fmt(c.total)} Ks`;
-  const last=document.createElement('p');last.className='history-meta';last.textContent='နောက်ဆုံးမှတ်တမ်း: '+(c.lastDate||'ရက်စွဲမသိ');
-  const open=document.createElement('button');open.className='wide';open.textContent='Customer Profile ကြည့်ရန်';open.onclick=()=>openCustomerProfile(c.key);
-  box.append(name,phone,stats,last,open);host.append(box);
- }
-}
-function openCustomerProfile(key){
- const c=collectCustomers().find(x=>x.key===key);if(!c)return;
- $('customerPage').hidden=true;$('customerProfilePage').hidden=false;
- $('customerProfileTitle').textContent=c.name||'Customer Profile';
- $('customerProfileSummary').textContent=[c.phone?'ဖုန်း: '+c.phone:'ဖုန်းနံပါတ် မရှိသေးပါ',`Repair ${c.repairCount} ကြိမ်`,`Sales ${c.saleCount} ဘောင်ချာ`,`အရောင်းစုစုပေါင်း ${fmt(c.total)} Ks`].join(' · ');
- const host=$('customerProfileRecords');host.replaceChildren();
- const records=[...c.records].sort((a,b)=>String(b.date).localeCompare(String(a.date))||timeMs(b.createdAt)-timeMs(a.createdAt));
- if(!records.length){const p=document.createElement('p');p.className='history-empty';p.textContent='မှတ်တမ်း မရှိသေးပါ။';host.append(p);return;}
- for(const r of records){
-  const box=document.createElement('article');box.className='view-entry';
-  const title=document.createElement('strong');title.textContent=r.kind==='repair'?'📱 Repair · '+(r.model||'ဖုန်း'):'🛒 Sales · '+(r.item||'အရောင်း');
-  const detail=document.createElement('p');detail.className='history-meta';
-  detail.textContent=r.kind==='repair'?`${r.date||''} · ${r.issue||''} · ${repairStatusLabel(r.repairStatus||'received')}${r.voided?' · ပယ်ဖျက်ထား':''}`:`${r.date||''} · ${fmt(saleTotalOf(r))} Ks${r.voided?' · ပယ်ဖျက်ထား':''}`;
-  const id=document.createElement('p');id.className='audit-id';id.textContent='Record ID: '+r.id;
-  box.append(title,detail,id);host.append(box);
- }
-}
-
-function openHistory(){ $('home').hidden=true;$('editor').hidden=true;$('recyclePage').hidden=true;$('receivedPage').hidden=true;$('deletedPage').hidden=true;$('salesPage').hidden=true;$('customerPage').hidden=true;$('customerProfilePage').hidden=true;$('historyPage').hidden=false;renderHistory(); }
-
-$('search').oninput=render;$('clearSearch').onclick=()=>{$('search').value='';render();$('search').focus();};$('newRepair').onclick=()=>openForm('repair');$('newSale').onclick=()=>openForm('sale');$('openCustomers').onclick=openCustomers;$('customerBack').onclick=showHome;$('customerProfileBack').onclick=()=>{$('customerProfilePage').hidden=true;$('customerPage').hidden=false;renderCustomers();};$('customerSearch').addEventListener('input',renderCustomers);$('openHistory').onclick=openHistory;$('openSales').onclick=openSalesHistory;$('openRecycle').onclick=openRecycleBin;$('openReceived').onclick=openReceived;$('openDeleted').onclick=openDeleted;$('historyBack').onclick=showHome;$('recycleBack').onclick=showHome;$('receivedBack').onclick=showHome;$('deletedBack').onclick=showHome;$('salesBack').onclick=showHome;$('salesSearch').addEventListener('input',renderSalesHistory);$('salesSearch').addEventListener('search',renderSalesHistory);$('salesFrom').onchange=renderSalesHistory;$('salesTo').onchange=renderSalesHistory;$('clearSalesFilters').onclick=()=>{$('salesSearch').value='';$('salesFrom').value='';$('salesTo').value='';renderSalesHistory();};$('receivedSearch').oninput=renderReceived;$('deletedSearch').oninput=renderDeleted;$('recycleSearch').oninput=renderRecycleBin;$('historySearch').addEventListener('input',renderHistory);$('historySearch').addEventListener('search',renderHistory);$('historySearch').addEventListener('change',renderHistory);$('historyType').onchange=renderHistory;$('historyFrom').onchange=renderHistory;$('historyTo').onchange=renderHistory;$('clearHistoryFilters').onclick=()=>{$('historySearch').value='';$('historyType').value='all';$('historyFrom').value='';$('historyTo').value='';renderHistory();};$('back').onclick=()=>showHome();sale.oninput=updateTotal;$('saleItems').addEventListener('input',updateTotal);$('addSaleItem').onclick=()=>{addSaleItemRow({item:'',qty:1,price:''},true,true);};$('saleItems').addEventListener('click',e=>{const button=e.target.closest('.sale-item-remove');if(!button||button.disabled)return;button.closest('.sale-item-row').remove();renumberSaleItems();updateTotal();if(!$('editor').hidden&&!busy)formDirty=true;});repair.onsubmit=e=>save(e,'repair');sale.onsubmit=e=>save(e,'sale');
-for(const form of [repair,sale]){form.addEventListener('input',()=>{if(!$('editor').hidden&&!busy)formDirty=true;});form.addEventListener('change',()=>{if(!$('editor').hidden&&!busy)formDirty=true;});}
-$('issueSuggestions').addEventListener('click',e=>{const button=e.target.closest('button[data-issue]');if(!button)return;const field=repair.elements.issue,choice=button.dataset.issue,current=field.value.trim();if(!current)field.value=choice;else if(!current.toLowerCase().includes(choice.toLowerCase()))field.value=current+'; '+choice;formDirty=true;field.focus();});
-$('logout').onclick=async()=>{if(formDirty&&!confirm('မသိမ်းရသေးသော အချက်အလက်များ ပျောက်သွားနိုင်ပါသည်။ ထွက်မှာ သေချာပါသလား?'))return;try{await signOut(auth)}catch(err){$('notice').textContent=err.message}};
-window.addEventListener('beforeunload',e=>{if(formDirty){e.preventDefault();e.returnValue='';}});
-
 let authBusy=false;
 const loginForm=$('loginForm'), pw=$('loginPassword');
 function showPassword(show){pw.type=show?'text':'password';$('togglePassword').textContent=show?'Hide':'Show';$('togglePassword').setAttribute('aria-pressed',String(show));}
@@ -559,7 +919,47 @@ $('togglePassword').onclick=()=>showPassword(pw.type==='password');
 loginForm.onsubmit=async e=>{e.preventDefault();if(authBusy)return;setAuthBusy(true);clearAuthMessages();try{await signInWithEmailAndPassword(auth,loginForm.elements.email.value.trim(),pw.value);loginForm.reset();showPassword(false);}catch(err){$('loginError').textContent=['auth/invalid-credential','auth/wrong-password','auth/user-not-found'].includes(err.code)?'Email သို့မဟုတ် Password မမှန်ပါ။ ပြန်စစ်ပါ သို့မဟုတ် Password Reset လုပ်ပါ။':'ဝင်၍မရပါ — '+err.message;}finally{setAuthBusy(false);}};
 $('resetPassword').onclick=async()=>{if(authBusy)return;clearAuthMessages();const email=loginForm.elements.email;email.value=email.value.trim();if(!email.reportValidity())return;if(!confirm('ရိုက်ထားသော Email သို့ Password Reset Link ပို့မည်။ ဆက်လုပ်မလား?'))return;setAuthBusy(true);try{await sendPasswordResetEmail(auth,email.value);$('resetNotice').textContent='အကောင့်ရှိပါက Password Reset Email ပို့ပေးပါမည်။ Inbox နှင့် Spam ကို စစ်ပါ။';pw.value='';showPassword(false);}catch(err){if(err.code==='auth/user-not-found'){$('resetNotice').textContent='အကောင့်ရှိပါက Password Reset Email ပို့ပေးပါမည်။ Inbox နှင့် Spam ကို စစ်ပါ။';}else{$('loginError').textContent=err.code==='auth/too-many-requests'?'အကြိမ်များလွန်းပါသည်။ ခဏကြာမှ ပြန်စမ်းပါ။':'Password Reset မအောင်မြင်ပါ — '+err.message;}}finally{setAuthBusy(false);}};
 
-onAuthStateChanged(auth,user=>{session++;if(unsub)unsub();unsub=null;list=[];busy=false;setSync(false);$('search').value='';$('notice').textContent='';$('editor').hidden=true;$('home').hidden=true;$('historyPage').hidden=true;$('recyclePage').hidden=true;$('receivedPage').hidden=true;$('deletedPage').hidden=true;$('salesPage').hidden=true;$('logout').hidden=true;$('login').hidden=true;if(!user){$('login').hidden=false;status('Sign in');return;}if(user.uid!==owner){$('loginError').textContent='Owner အကောင့်သာ အသုံးပြုနိုင်ပါသည်။';signOut(auth).catch(()=>{});return;}$('logout').hidden=false;$('loginError').textContent='';showHome();status('Syncing…');unsub=onSnapshot(records,{includeMetadataChanges:true},snap=>{list=snap.docs.map(d=>({...d.data(),id:d.id}));const ok=!snap.metadata.fromCache&&!snap.metadata.hasPendingWrites;setSync(ok);status(ok?'Cloud synced ✓':'Syncing / offline',ok?'ok':'');$('customerCount').textContent=String(collectCustomers().length);render();if(!$('historyPage').hidden)renderHistory();if(!$('recyclePage').hidden)renderRecycleBin();if(!$('receivedPage').hidden)renderReceived();if(!$('deletedPage').hidden)renderDeleted();if(!$('salesPage').hidden)renderSalesHistory();if(!$('customerPage').hidden)renderCustomers();if(!$('customerProfilePage').hidden){const title=$('customerProfileTitle').textContent;const c=collectCustomers().find(x=>x.name===title);if(c)openCustomerProfile(c.key);}},err=>{setSync(false);status('Sync failed','bad');$('notice').textContent='Firebase: '+err.message;render();if(!$('historyPage').hidden)renderHistory();if(!$('recyclePage').hidden)renderRecycleBin();if(!$('receivedPage').hidden)renderReceived();if(!$('deletedPage').hidden)renderDeleted();if(!$('salesPage').hidden)renderSalesHistory();if(!$('customerPage').hidden)renderCustomers();});},err=>{status('Sign-in error','bad');$('notice').textContent=err.message;});
-window.addEventListener('offline',()=>{setSync(false);status('Offline','bad');$('notice').textContent='အင်တာနက်မရှိပါ။ Cloud Sync ပြန်မရမချင်း Save / Edit / Delete မလုပ်နိုင်ပါ။ ရိုက်ထားသော Form ကို မသိမ်းရသေးလျှင် Refresh မလုပ်ပါနှင့်။';render();if(!$('historyPage').hidden)renderHistory();if(!$('recyclePage').hidden)renderRecycleBin();if(!$('receivedPage').hidden)renderReceived();if(!$('deletedPage').hidden)renderDeleted();if(!$('salesPage').hidden)renderSalesHistory();});
-window.addEventListener('online',()=>{status('Syncing…');$('notice').textContent='အင်တာနက်ပြန်ရရှိပါပြီ။ Cloud Sync ပြီးသည်အထိ ခဏစောင့်ပါ။'});
-if('serviceWorker' in navigator)navigator.serviceWorker.register('./sw.js').catch(()=>{});
+$('pageBack').onclick=$('back').onclick=back;
+$('search').oninput=()=>{view.limit=40;home()};
+$('clearSearch').onclick=()=>{$('search').value='';home();$('search').focus()};
+$('newSale').onclick=()=>go('edit',{kind:'sale'});
+$('newRepair').onclick=()=>go('edit',{kind:'repair'});
+$('settings').onclick=()=>go('settings');
+$('homeLink').onclick=()=>{
+ if(!isOwner||busy||formDirty&&!confirm('မသိမ်းရသေးတဲ့ စာရင်းကို ပယ်ပြီး ပင်မစာမျက်နှာသို့ သွားမလား။'))return;
+ trail=[];$('search').value='';go('home',{},true);
+};
+$('logout').onclick=async()=>{
+ if(busy||formDirty&&!confirm('မသိမ်းရသေးတဲ့စာရင်းရှိတယ်။ ထွက်မလား။'))return;
+ try{await signOut(auth)}catch(e){notify(e.message,true)}
+};
+window.addEventListener('beforeunload',e=>{if(formDirty||busy){e.preventDefault();e.returnValue=''}});
+window.addEventListener('offline',()=>{if(DEMO)return;synced=false;status('Offline','bad');lockUI();notify('Cloud ချိတ်ဆက်ပြီးမှ သိမ်းနိုင်ပါမည်။ Form မပိတ်ပါနှင့်။',true)});
+window.addEventListener('online',()=>{if(isOwner&&!synced)status('Syncing…')});
+function reset(){
+ session++;unsub?.();unsub=null;busy=false;isOwner=false;synced=false;clearPrivate();lockUI();showPassword(false);pw.value='';
+}
+onAuthStateChanged(auth,user=>{
+ reset();
+ if(!user){$('login').hidden=false;status('Sign in');return}
+ if(user.uid!==owner){$('loginError').textContent='Owner အကောင့်သာ သုံးနိုင်သည်။';signOut(auth).catch(()=>{$('logout').hidden=false});return}
+ isOwner=true;const token=session;
+ $('logout').hidden=false;clearAuthMessages();status('Syncing…');mount();
+ unsub=onSnapshot(records,{includeMetadataChanges:true},snap=>{
+  if(token!==session||auth.currentUser?.uid!==owner)return;
+  if(snap.metadata.hasPendingWrites){synced=false;lockUI();return}
+  indexData(snap.docs.map(d=>({...d.data(),id:d.id})));
+  const was=synced;synced=DEMO||(!snap.metadata.fromCache&&navigator.onLine!==false);
+  status(DEMO?'Offline demo':synced?'Cloud synced ✓':'Syncing / offline',synced?'ok':'');
+  if(!was&&synced&&$('notice').textContent.startsWith('Cloud'))notify();
+  if(incompatible)notify('V2.0 ဒေတာရှိပြီးသားဖြစ်လို့ V2.0 နဲ့ပဲ ဆက်သုံးပါ။',true);
+  refresh();
+ },err=>{
+  if(token!==session)return;
+  synced=false;lockUI();status('Sync failed','bad');notify('Firebase • '+err.message,true);
+ });
+},err=>{reset();status('Sign-in error','bad');notify(err.message,true)});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&isOwner&&view.name==='home')home()});
+setInterval(()=>{if(isOwner&&view.name==='home'&&$('day').textContent!==today())home()},60000);
+if(!DEMO&&'serviceWorker' in navigator)navigator.serviceWorker.register('./sw.js').catch(()=>{});
+window.shopBooted=true;$('bootError').hidden=true;
